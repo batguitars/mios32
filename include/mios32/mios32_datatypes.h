@@ -18,35 +18,45 @@
 // following check to ensure that typedefs won't be declared again from stm32f10x.h
 #if !defined(__STM32F10x_H) && !defined(__STM32F4xx_H)
 
-typedef signed long  s32;
+// 32bit types have to stay 32bit on 64bit hosts (emulation): "long" is
+// 64bit on LP64 systems (Linux, MacOS), but the firmware relies on
+// 32bit wrap-around, struct/union layouts ("u32 ALL") and file formats.
+// On the 32bit MCUs nothing changes.
+#if defined(__LP64__)
+# define MIOS32_DATATYPE_32BIT int
+#else
+# define MIOS32_DATATYPE_32BIT long
+#endif
+
+typedef signed MIOS32_DATATYPE_32BIT  s32;
 typedef signed short s16;
 typedef signed char  s8;
 
-typedef signed long  const sc32;  /* Read Only */
+typedef signed MIOS32_DATATYPE_32BIT  const sc32;  /* Read Only */
 typedef signed short const sc16;  /* Read Only */
 typedef signed char  const sc8;   /* Read Only */
 
-typedef volatile signed long  vs32;
+typedef volatile signed MIOS32_DATATYPE_32BIT  vs32;
 typedef volatile signed short vs16;
 typedef volatile signed char  vs8;
 
-typedef volatile signed long  const vsc32;  /* Read Only */
+typedef volatile signed MIOS32_DATATYPE_32BIT  const vsc32;  /* Read Only */
 typedef volatile signed short const vsc16;  /* Read Only */
 typedef volatile signed char  const vsc8;   /* Read Only */
 
-typedef unsigned long  u32;
+typedef unsigned MIOS32_DATATYPE_32BIT  u32;
 typedef unsigned short u16;
 typedef unsigned char  u8;
 
-typedef unsigned long  const uc32;  /* Read Only */
+typedef unsigned MIOS32_DATATYPE_32BIT  const uc32;  /* Read Only */
 typedef unsigned short const uc16;  /* Read Only */
 typedef unsigned char  const uc8;   /* Read Only */
 
-typedef volatile unsigned long  vu32;
+typedef volatile unsigned MIOS32_DATATYPE_32BIT  vu32;
 typedef volatile unsigned short vu16;
 typedef volatile unsigned char  vu8;
 
-typedef volatile unsigned long  const vuc32;  /* Read Only */
+typedef volatile unsigned MIOS32_DATATYPE_32BIT  const vuc32;  /* Read Only */
 typedef volatile unsigned short const vuc16;  /* Read Only */
 typedef volatile unsigned char  const vuc8;   /* Read Only */
 
