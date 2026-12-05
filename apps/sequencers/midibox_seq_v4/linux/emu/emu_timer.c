@@ -20,6 +20,7 @@
 #include <stdatomic.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -96,10 +97,16 @@ static void timer_thread_start(emu_timer_t *t)
   memset(&param, 0, sizeof(param));
   param.sched_priority = 45;
   pthread_attr_setschedparam(&attr, &param);
-  if( pthread_create(&t->thread, &attr, timer_thread, t) != 0 )
-    pthread_create(&t->thread, NULL, timer_thread, t);
+  int err = pthread_create(&t->thread, &attr, timer_thread, t);
+  if( err != 0 ) // no permission for SCHED_FIFO: normal priority
+    err = pthread_create(&t->thread, NULL, timer_thread, t);
   pthread_attr_destroy(&attr);
 
+  if( err != 0 ) {
+    fprintf(stderr, "ERROR: failed to start timer thread %d (%s) - the sequencer clock won't run\n",
+            (int)(t - timers), strerror(err));
+    return; // thread_started stays 0: EMU_TIMER_Stop() doesn't join it
+  }
   t->thread_started = 1;
 }
 

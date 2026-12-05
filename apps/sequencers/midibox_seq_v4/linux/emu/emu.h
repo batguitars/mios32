@@ -23,10 +23,13 @@ extern s32  EMU_TasksStart(void);
 extern void EMU_TasksStop(void);
 extern void EMU_TasksStatsPrint(FILE *f);
 extern void EMU_TasksStatsPrintInterval(FILE *f);
+extern void EMU_TasksCallInUI(void (*fn)(void));
+extern int  EMU_TasksUICallPending(void);
 
 // emu_midi.c
 extern s32  EMU_MIDI_Init(const char *client_name);
 extern void EMU_MIDI_Exit(void);
+extern u32  EMU_MIDI_TxDroppedGet(void);
 extern void EMU_MIDI_DebugOutputEnable(int enable);
 extern void EMU_MIDI_TerminalInput(const char *line);
 extern void EMU_MIDI_TxStatsGet(u32 *note_on, u32 *clock);

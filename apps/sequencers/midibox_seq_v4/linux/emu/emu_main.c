@@ -34,6 +34,9 @@
 #include "seq_hwcfg.h"
 #include "seq_core.h"
 #include "seq_ui_pages.h"
+#include "seq_pattern.h"
+#include <pthread.h>
+#include <stdatomic.h>
 
 #include "emu.h"
 #include "emu_sd.h"
@@ -210,6 +213,7 @@ static int selftest_matrix(int blm, int tpd)
 
     // remember the position rows
     u8 pos_row[16];
+    memset(pos_row, 0xff, sizeof(pos_row)); // 0xff: no position LED
     for(int col=0; col<16; ++col)
       for(int row=0; row<8; ++row)
         if( EMU_MATRIX_TPDLedGet(row, col) & 2 )
@@ -223,9 +227,10 @@ static int selftest_matrix(int blm, int tpd)
     EMU_MIDI_TerminalInput("stop");
     run_ms(100);
     int moved = 0;
-    for(int row=0; row<8; ++row)
-      if( row != pos_row[0] )
-        moved |= (EMU_MATRIX_TPDLedGet(row, 0) & 2) != 0;
+    if( pos_row[0] != 0xff ) // otherwise the check above has failed already
+      for(int row=0; row<8; ++row)
+        if( row != pos_row[0] )
+          moved |= (EMU_MATRIX_TPDLedGet(row, 0) & 2) != 0;
     printf("%s: TPD position LEDs moved while playing\n", moved ? "ok  " : "FAIL");
     failed |= !moved;
   }
@@ -330,6 +335,40 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
         failed = 1;
       } else {
         printf("ok  : bank 1 loaded, %d patterns\n", (int)SEQ_FILE_B_NumPatterns(0));
+
+        // the firmware keeps read files open (FILE_ReadReOpen()): reading
+        // many other files must not invalidate the bank file
+        char dir[PATH_MAX], host[PATH_MAX + 32], fw_path[64];
+        snprintf(dir, sizeof(dir), "%s/EMUTEST", sd_dir);
+        mkdir(dir, 0755);
+        int n_files = 300, read_ok = 0;
+        for(int i=0; i<n_files; ++i) {
+          snprintf(host, sizeof(host), "%s/F%03d.TXT", dir, i);
+          FILE *f = fopen(host, "w");
+          if( f ) { fputc('A' + i % 26, f); fclose(f); }
+          file_t ft;
+          u8 byte = 0;
+          snprintf(fw_path, sizeof(fw_path), "/EMUTEST/F%03d.TXT", i);
+          MUTEX_SDCARD_TAKE;
+          if( FILE_ReadOpen(&ft, fw_path) >= 0 ) {
+            if( FILE_ReadByte(&byte) >= 0 && byte == 'A' + i % 26 )
+              ++read_ok;
+            FILE_ReadClose(&ft);
+          }
+          MUTEX_SDCARD_GIVE;
+        }
+        MUTEX_SDCARD_TAKE;
+        s32 pstatus = SEQ_FILE_B_PatternRead(0, 1, 0, 0); // bank 1, pattern A2 -> group 1
+        MUTEX_SDCARD_GIVE;
+        int ok = read_ok == n_files && pstatus >= 0;
+        printf("%s: read %d other files, then loaded pattern A2 from bank 1 (status %d)\n",
+               ok ? "ok  " : "FAIL", read_ok, (int)pstatus);
+        failed |= !ok;
+        for(int i=0; i<n_files; ++i) {
+          snprintf(host, sizeof(host), "%s/F%03d.TXT", dir, i);
+          unlink(host);
+        }
+        rmdir(dir);
       }
 
       // play the default session for 2 seconds via the terminal (like MIOS Studio)
@@ -390,6 +429,8 @@ static void usage(const char *prog)
           "  --no-config       ignore the options file (see below)\n"
           "  --selftest        boot headless, run some seconds of firmware time and check\n"
           "                    the LCD output (and the session files if --sd is given)\n"
+          "  --stress-test     headless with real threads: pattern changes while playing,\n"
+          "                    fails on a deadlock (--run-for sets the duration, default 10 s)\n"
           "\n"
           "Options file: $XDG_CONFIG_HOME/mbseq-emu/options (~/.config/mbseq-emu/options),\n"
           "e.g. \"--blm --tpd --bpm\"; inserted before the command line options.\n"
@@ -467,6 +508,7 @@ static int panel_test_step(double t)
   static int step;
   static float bpm0;
   static double t_mark;
+  static int fast0, fast1;
   static u16 blm_row0;
 
   switch( step ) {
@@ -579,6 +621,57 @@ static int panel_test_step(double t)
       float bpm1 = seq_core_bpm_preset_tempo[seq_core_bpm_preset_num];
       int ok = (int)(bpm1*10 + 0.5f) == (int)(bpm0*10 + 0.5f) + 1;
       printf("%s: key + -> tempo %.1f -> %.1f BPM\n", ok ? "ok  " : "FAIL", bpm0, bpm1);
+      if( !ok )
+        return -1;
+    }
+    // Enter holds SELECT, click on SELECT: mouse up must not release it
+    key("KEY:%d", SDL_SCANCODE_RETURN, 1);
+    t_mark = t;
+    break;
+  case 18: if( t < t_mark + 0.2 ) return 1; EMU_PANEL_TestEventPush("Select", 0, 0, 1); t_mark = t; break;
+  case 19: if( t < t_mark + 0.2 ) return 1; EMU_PANEL_TestEventPush("Select", 0, 0, 0); t_mark = t; break;
+  case 20:
+    if( t < t_mark + 0.3 ) return 1;
+    if( !seq_ui_button_state.SELECT_PRESSED ) {
+      printf("FAIL: SELECT released by mouse up although Enter is still held\n");
+      return -1;
+    }
+    key("KEY:%d", SDL_SCANCODE_RETURN, 0);
+    t_mark = t;
+    break;
+  case 21:
+    if( t < t_mark + 0.3 ) return 1;
+    if( seq_ui_button_state.SELECT_PRESSED ) {
+      printf("FAIL: SELECT still pressed after Enter was released\n");
+      return -1;
+    }
+    printf("ok  : Enter + click on SELECT: held until Enter is released\n");
+    // Shift tap toggles FAST (default: toggle mode); a combination like
+    // Shift+F12 must not (not F1: selecting a track lets the firmware's
+    // "auto fast" mode set FAST by itself)
+    fast0 = seq_ui_button_state.FAST_ENCODERS;
+    key("KEY:%d", SDL_SCANCODE_LSHIFT, 1);
+    t_mark = t;
+    break;
+  case 22: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_LSHIFT, 0); t_mark = t; break;
+  case 23:
+    if( t < t_mark + 0.3 ) return 1;
+    fast1 = seq_ui_button_state.FAST_ENCODERS;
+    key("KEY:%d", SDL_SCANCODE_LSHIFT, 1);
+    t_mark = t;
+    break;
+  case 24: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_F12, 1); key("KEY:%d", SDL_SCANCODE_F12, 0); t_mark = t; break;
+  case 25: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_F12, 1); key("KEY:%d", SDL_SCANCODE_F12, 0); t_mark = t; break; // help closed again
+  case 26: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_LSHIFT, 0); t_mark = t; break;
+  case 27:
+    if( t < t_mark + 0.3 ) return 1;
+    {
+      int toggle = seq_hwcfg_button_beh.fast;
+      int fast2 = seq_ui_button_state.FAST_ENCODERS;
+      // toggle mode: tap switches, Shift+F12 doesn't; momentary: off after release
+      int ok = toggle ? (fast1 != fast0 && fast2 == fast1) : (!fast1 && !fast2);
+      printf("%s: Shift (%s FAST): tap %d -> %d, Shift+F12 -> %d\n", ok ? "ok  " : "FAIL",
+             toggle ? "toggle" : "momentary", fast0, fast1, fast2);
       return ok ? 0 : -1;
     }
   }
@@ -592,17 +685,19 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
   struct timespec start, now, last_timing;
   int stdin_open = 1;
   char line[256];
+  size_t line_len = 0;
 
   signal(SIGINT, signal_handler);
   signal(SIGTERM, signal_handler);
 
+  if( panel_test && !gui ) { // checked before the threads are started
+    fprintf(stderr, "ERROR: --panel-test requires the front panel\n");
+    return 1;
+  }
   EMU_Boot();
   if( EMU_TasksStart() < 0 ) {
     fprintf(stderr, "ERROR: failed to start the task threads\n");
-    return 1;
-  }
-  if( panel_test && !gui ) {
-    fprintf(stderr, "ERROR: --panel-test requires the front panel\n");
+    EMU_TIMER_Stop(); // EMU_Boot() may have started timers
     return 1;
   }
   // open the window once the hardware config (MBSEQ_HW.V4) is final, so
@@ -621,8 +716,12 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
   }
 
   if( gui && EMU_PANEL_Init(gui) < 0 ) {
-    if( panel_test )
+    if( panel_test ) {
+      // stop the firmware before main() closes MIDI
+      EMU_TIMER_Stop();
+      EMU_TasksStop();
       return 1;
+    }
     fprintf(stderr, "WARNING: no front panel (use --headless to suppress this warning)\n");
     gui = 0;
   }
@@ -638,12 +737,30 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
     struct pollfd pfd = { 0, POLLIN, 0 };
 
     // with the panel: ~60 frames per second (vsync may block in addition)
+    // stdin is read with read(), not via stdio: poll() doesn't see lines
+    // which are already in a FILE buffer, and an incomplete line must not
+    // block the panel
     if( poll(&pfd, stdin_open ? 1 : 0, gui ? 16 : 100) > 0 ) {
-      if( fgets(line, sizeof(line), stdin) ) {
-        line[strcspn(line, "\r\n")] = 0;
-        EMU_MIDI_TerminalInput(line);
-      } else {
+      char buf[256];
+      ssize_t n = read(0, buf, sizeof(buf));
+      if( n <= 0 ) {
         stdin_open = 0; // EOF (e.g. started in background): keep running
+        if( line_len ) { // last line without newline
+          line[line_len] = 0;
+          EMU_MIDI_TerminalInput(line);
+          line_len = 0;
+        }
+      }
+      for(ssize_t i=0; i<n; ++i) {
+        if( buf[i] == '\n' || buf[i] == '\r' ) {
+          if( line_len ) {
+            line[line_len] = 0;
+            EMU_MIDI_TerminalInput(line);
+            line_len = 0;
+          }
+        } else if( line_len < sizeof(line)-1 ) {
+          line[line_len++] = buf[i];
+        }
       }
     }
 
@@ -699,6 +816,103 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
 // # starts a comment, ~/ is expanded. They are inserted before the command
 // line options. Skipped with --no-config and for --selftest/--panel-test.
 /////////////////////////////////////////////////////////////////////////////
+/////////////////////////////////////////////////////////////////////////////
+// --stress-test: real threads, sequencer running, pattern changes with
+// mixer map coupling and load time logging (both send MIDI from within the
+// critical section of SEQ_PATTERN_Handler). A watchdog fails the test if
+// the sequencer or the UI task stop making progress (deadlock).
+/////////////////////////////////////////////////////////////////////////////
+static _Atomic u32 stress_changes; // pattern changes requested by the UI task
+static _Atomic int stress_done;
+
+static void stress_change_pattern(void)
+{
+  static u8 n;
+  for(u8 group=0; group<SEQ_CORE_NUM_GROUPS; ++group) {
+    seq_pattern_t p;
+    p.ALL = 0;
+    p.group = group;     // A..D
+    p.num = (n + group) & 1; // 1 <-> 2
+    SEQ_PATTERN_Change(group, p, 0); // synched to the next step: SEQ_PATTERN_Handler loads it
+  }
+  ++n;
+  atomic_fetch_add(&stress_changes, 1);
+}
+
+static void *stress_watchdog(void *arg)
+{
+  (void)arg;
+  u32 last_tick = 0, last_changes = 0;
+  int stuck_ms = 0;
+  while( !atomic_load(&stress_done) ) {
+    struct timespec d = { 0, 100*1000*1000 };
+    nanosleep(&d, NULL);
+    u32 tick = SEQ_BPM_TickGet(), changes = atomic_load(&stress_changes);
+    if( tick != last_tick && changes != last_changes ) {
+      stuck_ms = 0;
+    } else if( (stuck_ms += 100) >= 3000 ) {
+      printf("FAIL: deadlock - no progress for 3 s (sequencer %s, UI task %s)\n",
+             tick == last_tick ? "stuck" : "running", changes == last_changes ? "stuck" : "running");
+      printf("STRESS TEST FAILED\n");
+      fflush(stdout);
+      _exit(1); // the firmware threads can't be stopped anymore
+    }
+    last_tick = tick;
+    last_changes = changes;
+  }
+  return NULL;
+}
+
+static int stress_test(double seconds)
+{
+  struct timespec t0, now, d = { 0, 10*1000*1000 };
+
+  EMU_Boot();
+  if( EMU_TasksStart() < 0 ) {
+    fprintf(stderr, "ERROR: failed to start the task threads\n");
+    return 1;
+  }
+
+  // session loaded? (max. 10 s)
+  for(int i=0; i<1000 && !SEQ_FILE_B_NumPatterns(0); ++i)
+    nanosleep(&d, NULL);
+  int status = 0;
+  if( !SEQ_FILE_B_NumPatterns(0) ) {
+    printf("FAIL: no session loaded (run \"make check\" first)\n");
+    status = 1;
+  } else {
+    seq_core_options.PATTERN_MIXER_MAP_COUPLING = 1;
+    seq_pattern_log_load_time = 1;
+    EMU_MIDI_TerminalInput("play");
+
+    pthread_t wd;
+    pthread_create(&wd, NULL, stress_watchdog, NULL);
+
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    do {
+      // one request at a time, executed by the Period1mS task like a button press
+      if( !EMU_TasksUICallPending() )
+        EMU_TasksCallInUI(stress_change_pattern);
+      struct timespec w = { 0, 50*1000*1000 };
+      nanosleep(&w, NULL);
+      clock_gettime(CLOCK_MONOTONIC, &now);
+    } while( (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9 < seconds );
+
+    atomic_store(&stress_done, 1);
+    pthread_join(wd, NULL);
+    EMU_MIDI_TerminalInput("stop");
+
+    printf("ok  : %u pattern change requests in %.0f s while playing, no deadlock (tick %u)\n",
+           (unsigned)atomic_load(&stress_changes), seconds, (unsigned)SEQ_BPM_TickGet());
+    printf("STRESS TEST PASSED\n");
+  }
+
+  EMU_TIMER_Stop();
+  EMU_TasksStop();
+  return status;
+}
+
+
 static const char *config_path(void)
 {
   static char path[PATH_MAX];
@@ -746,7 +960,7 @@ static int config_args(int argc, char *argv[], int *new_argc, char ***new_argv)
 
   for(int i=1; i<argc; ++i)
     if( strcmp(argv[i], "--no-config") == 0 || strcmp(argv[i], "--selftest") == 0 ||
-        strcmp(argv[i], "--panel-test") == 0 )
+        strcmp(argv[i], "--panel-test") == 0 || strcmp(argv[i], "--stress-test") == 0 )
       return 0;
 
   if( !(path = config_path()) || !(f = fopen(path, "r")) )
@@ -801,7 +1015,7 @@ int main(int argc, char *argv[])
   const char *midi_name = "MIDIbox SEQ V4 Emu";
   int gui = 1, scale = 1, panel_test = 0, force_blm = 0, force_tpd = 0, force_bpm = 0;
   const char *screenshot = NULL;
-  int no_sd = 0, no_midi = 0, do_selftest = 0, print_lcd = 0, print_timing = 0, quiet = 0;
+  int no_sd = 0, no_midi = 0, do_selftest = 0, stress = 0, print_lcd = 0, print_timing = 0, quiet = 0;
   double run_for_s = 0;
   int status;
 
@@ -845,6 +1059,8 @@ int main(int argc, char *argv[])
       panel_test = 1;
     } else if( strcmp(argv[i], "--selftest") == 0 ) {
       do_selftest = 1;
+    } else if( strcmp(argv[i], "--stress-test") == 0 ) {
+      stress = 1;
     } else if( strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0 ) {
       usage(argv[0]);
       return 0;
@@ -880,6 +1096,12 @@ int main(int argc, char *argv[])
 
   if( !no_midi )
     EMU_MIDI_Init(midi_name); // continues without MIDI on errors
+
+  if( stress ) {
+    status = stress_test(run_for_s > 0 ? run_for_s : 10);
+    EMU_MIDI_Exit();
+    return status;
+  }
 
   status = run_interactive(gui ? scale : 0, print_lcd, print_timing, run_for_s, screenshot, panel_test);
 

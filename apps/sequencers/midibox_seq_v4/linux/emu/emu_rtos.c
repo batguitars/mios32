@@ -7,6 +7,16 @@
  * empty: they share one recursive mutex with MIOS32_IRQ_Disable()/Enable(),
  * since on the target both prevent the sequencer tasks from preempting each
  * other, and the emulation runs those tasks in real threads.
+ *
+ * Lock order: an outermost portENTER_CRITICAL() takes the MIDI OUT mutex
+ * before the IRQ mutex. SEQ_TASK_MIDI holds MIDI OUT and then disables IRQs
+ * (SEQ_BPM_ChkReq*()), while SEQ_PATTERN_Handler() sends MIDI from within its
+ * critical section (mixer map coupling, debug messages): with the opposite
+ * order both threads would wait for each other forever. On the target a
+ * lower priority task only runs while the MIDI task waits, so MIDI OUT is
+ * always free there - waiting for it here gives the same situation.
+ * MIOS32_IRQ_Disable() doesn't do this: the timer/SRIO "interrupts" use it
+ * and must not wait for the MIDI task.
  */
 
 #include <dlfcn.h> // dladdr(): -D_GNU_SOURCE in the Makefile (the prelude includes system headers first)
@@ -34,6 +44,11 @@ typedef struct {
   void *caller;
   struct timespec t0;
 } lock_info_t;
+
+// per thread: IRQ mutex nesting, and for each nested critical section
+// whether it took the MIDI OUT mutex (bit 0 = innermost)
+static __thread int irq_depth;
+static __thread unsigned long long crit_took_midiout;
 
 static lock_info_t irq_info = { "IRQ/critical" }, sdcard_info = { "SD Card" },
   midiin_info = { "MIDI IN" }, midiout_info = { "MIDI OUT" }, lcd_info = { "LCD" };
@@ -108,11 +123,13 @@ static void EMU_RTOS_Init(void)
 s32 MIOS32_IRQ_Disable(void)
 {
   LOCK(irq_mutex, irq_info);
+  ++irq_depth;
   return 0;
 }
 
 s32 MIOS32_IRQ_Enable(void)
 {
+  --irq_depth;
   UNLOCK(irq_mutex, irq_info);
   return 0;
 }
@@ -133,12 +150,24 @@ void vPortFree(void *pv)
 
 void portENTER_CRITICAL(void)
 {
+  // lock order MIDI OUT -> IRQ (see top of file); not if IRQs are already
+  // disabled by this thread, since that would reverse the order
+  int take_midiout = (irq_depth == 0);
+  if( take_midiout )
+    LOCK(midiout_mutex, midiout_info);
   LOCK(irq_mutex, irq_info);
+  ++irq_depth;
+  crit_took_midiout = (crit_took_midiout << 1) | (unsigned)take_midiout;
 }
 
 void portEXIT_CRITICAL(void)
 {
+  int took_midiout = crit_took_midiout & 1;
+  crit_took_midiout >>= 1;
+  --irq_depth;
   UNLOCK(irq_mutex, irq_info);
+  if( took_midiout )
+    UNLOCK(midiout_mutex, midiout_info);
 }
 
 void taskYIELD(void)

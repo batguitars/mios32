@@ -280,6 +280,13 @@ void EMU_MIDI_TerminalInput(const char *line)
 /////////////////////////////////////////////////////////////////////////////
 // ALSA output
 /////////////////////////////////////////////////////////////////////////////
+static _Atomic u32 tx_dropped; // events ALSA didn't accept
+
+u32 EMU_MIDI_TxDroppedGet(void)
+{
+  return atomic_load(&tx_dropped);
+}
+
 static void alsa_send_bytes(int port_ix, const u8 *buffer, int len)
 {
   snd_seq_event_t ev;
@@ -294,7 +301,13 @@ static void alsa_send_bytes(int port_ix, const u8 *buffer, int len)
       snd_seq_ev_set_source(&ev, seq_port[port_ix]);
       snd_seq_ev_set_subs(&ev);
       snd_seq_ev_set_direct(&ev);
-      snd_seq_event_output_direct(seq, &ev);
+      // non-blocking handle: -EAGAIN if a receiver doesn't read its events.
+      // Not retried: measured with a stopped receiver, retrying saved no
+      // event but delayed the sequencer; dropped events are counted instead
+      int r = snd_seq_event_output_direct(seq, &ev);
+      if( r < 0 && atomic_fetch_add(&tx_dropped, 1) == 0 )
+        fprintf(stderr, "WARNING: MIDI OUT: ALSA didn't accept an event (%s) - see the statistics when quitting\n",
+                snd_strerror(r));
     }
   }
   pthread_mutex_unlock(&alsa_mutex);
@@ -353,16 +366,18 @@ static void *alsa_rx_thread(void *arg)
     if( fds[nfds].revents )
       break; // EMU_MIDI_Exit()
 
-    pthread_mutex_lock(&alsa_mutex);
+    // the lock is taken per event: senders (sequencer thread) don't have to
+    // wait until a whole burst of incoming events is processed
     while( 1 ) {
       snd_seq_event_t *ev;
+      pthread_mutex_lock(&alsa_mutex);
       int status = snd_seq_event_input(seq, &ev);
+      if( status >= 0 && ev )
+        handle_event(ev); // ev belongs to the handle: process before unlocking
+      pthread_mutex_unlock(&alsa_mutex);
       if( status < 0 && status != -ENOSPC )
         break; // -EAGAIN: no more events
-      if( status >= 0 && ev )
-        handle_event(ev);
     }
-    pthread_mutex_unlock(&alsa_mutex);
   }
 
   return NULL;

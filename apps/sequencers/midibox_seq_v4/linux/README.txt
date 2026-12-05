@@ -61,10 +61,13 @@ Run:
              Shift+F1..F4   Group 1..4         Del     Clear
              Left / Right   Datawheel          Ctrl+C  Copy
              Up / Down      Up / Down          Ctrl+V  Paste
-             + / -          Tempo              Shift   Fast (held)
+             + / -          Tempo              Shift   Fast
            GP keys are the two upper rows of a US layout (other layouts:
            same key positions). When the window loses the focus, all keys
            are released.
+           Shift: the FAST button toggles by default (MBSEQ_HW.V4,
+           BUTTON_BEH FAST), then a Shift tap switches it; combinations
+           like Shift+F1 don't. With a momentary FAST button, Shift holds it.
 
   BLM/TPD: the virtual 16x4 BLM and TPD are emulated at the shift
            register level (multiplexing, latch timing of the DIN/DOUT chain,
@@ -96,13 +99,19 @@ Run:
 Self-tests ("make check"):
   1. boot without SD Card, LCDs must show something
   2. empty SD directory: create a session like the UI would, check the files
-  3. same directory again: session must load (64 patterns in bank 1), then
-     play 2 seconds via the terminal: notes and MIDI clocks must be sent
+  3. same directory again: session must load (64 patterns in bank 1); after
+     reading 300 other files a pattern must still load from the bank file
+     (the firmware keeps read files open); then play 2 seconds via the
+     terminal: notes and MIDI clocks must be sent
   4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, each of the
      64 BLM pads toggles its own step (checks the row timing), TPD shows one position LED per track which moves while
      playing, BPM display shows the tempo (also after turning the encoder)
-  5. (check-gui) clicks MUTE/EDIT and turns the BPM encoder with synthetic
-     SDL mouse events while the real threads run, and a BLM cell
+  5. --stress-test: real threads, sequencer running, 20 pattern changes per
+     second with mixer map coupling and load time logging (both send MIDI
+     from within a critical section); a watchdog fails on a deadlock
+  6. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
+     uses keyboard shortcuts (incl. key + mouse on the same button, Shift
+     for FAST) with synthetic SDL events while the real threads run
   Tests 1-4 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:

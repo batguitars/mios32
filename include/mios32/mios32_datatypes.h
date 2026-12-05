@@ -21,8 +21,9 @@
 // 32bit types have to stay 32bit on 64bit hosts (emulation): "long" is
 // 64bit on LP64 systems (Linux, MacOS), but the firmware relies on
 // 32bit wrap-around, struct/union layouts ("u32 ALL") and file formats.
+// Only for the Linux emulation: the MacOS/JUCE builds keep their types.
 // On the 32bit MCUs nothing changes.
-#if defined(__LP64__)
+#if defined(__LP64__) && defined(MIOS32_BOARD_LINUX)
 # define MIOS32_DATATYPE_32BIT int
 #else
 # define MIOS32_DATATYPE_32BIT long

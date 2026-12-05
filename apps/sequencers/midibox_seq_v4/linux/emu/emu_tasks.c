@@ -146,9 +146,27 @@ void EMU_TickRT(void)
 /////////////////////////////////////////////////////////////////////////////
 // One run of TASK_Period1mS (see the thread mapping above)
 /////////////////////////////////////////////////////////////////////////////
+// test hook: function executed once in the context of the Period1mS task
+// (like a request of the UI), see EMU_TasksCallInUI()
+static void (*_Atomic ui_call)(void);
+
+void EMU_TasksCallInUI(void (*fn)(void))
+{
+  atomic_store(&ui_call, fn);
+}
+
+int EMU_TasksUICallPending(void)
+{
+  return atomic_load(&ui_call) != NULL;
+}
+
 void EMU_TickPeriod1mS(void)
 {
   SEQ_TASK_Period1mS();
+
+  void (*fn)(void) = atomic_exchange(&ui_call, NULL);
+  if( fn )
+    fn();
 }
 
 
@@ -345,4 +363,6 @@ void EMU_TasksStatsPrint(FILE *f)
           (unsigned)stat_ticks, (unsigned)stat_late_ticks, (unsigned)stat_resyncs, stat_max_late_us,
           rt_thread_is_fifo ? " (SCHED_FIFO)" : "", (unsigned)EMU_TIMER_ResyncsGet());
   fprintf(f, "        Period1mS task: max. delay %ld uS (UI/LED handling, not the sequencer)\n", stat_p1ms_max_late_us);
+  if( EMU_MIDI_TxDroppedGet() )
+    fprintf(f, "        MIDI OUT: %u events not accepted by ALSA (receiver too slow?)\n", (unsigned)EMU_MIDI_TxDroppedGet());
 }

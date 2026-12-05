@@ -14,8 +14,12 @@
 #   make SANITIZE=address,undefined check   (build-address-undefined/)
 #
 
-MIOS32_PATH ?= $(abspath ../../../..)
-APP_PATH    := $(abspath ..)
+# always the tree this Makefile belongs to: an exported MIOS32_PATH (usual
+# for the firmware toolchain) may point to another checkout, which would mix
+# the drivers/headers of two trees
+EMU_DIR     := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+MIOS32_PATH := $(abspath $(EMU_DIR)/../../../..)
+APP_PATH    := $(abspath $(EMU_DIR)/..)
 
 comma   := ,
 BUILD   := build
@@ -159,6 +163,8 @@ check: $(TARGET)
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd --blm --tpd --bpm
+	rm -rf $(BUILD)/stress-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/stress-sd
+	./$(TARGET) --stress-test --no-config --sd $(BUILD)/stress-sd --no-midi --quiet --run-for 10
 
 # front panel: synthetic mouse events in an invisible window, on a copy of
 # the session created by "make check"

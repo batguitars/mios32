@@ -29,7 +29,7 @@
  *   Esc / Enter / Tab   Exit / Select / Menu
  *   Left/Right   datawheel,  Up/Down  Up/Down buttons
  *   + / -        tempo (typed characters, any keyboard layout)
- *   Shift        Fast (held)
+ *   Shift        Fast (tap if FAST toggles - the default -, else held)
  *   Ctrl+C / Ctrl+V / Del   Copy / Paste / Clear
  *
  * Runs in the main thread; the firmware runs in the task threads. LEDs and
@@ -755,6 +755,7 @@ void EMU_PANEL_Render(void)
 
 static panel_button_t *key_held[SDL_NUM_SCANCODES]; // button held by a key
 static int fast_by_shift;                           // FAST held by the Shift key
+static int shift_alone;                             // Shift pressed, no other key since
 
 static panel_button_t *button_by_label(const char *label)
 {
@@ -778,12 +779,24 @@ static void key_button_press(SDL_Scancode sc, panel_button_t *b, u32 t)
   button_update_pin(b);
 }
 
+// still held by the mouse or another key? (e.g. Shift = FAST + click on FAST)
+static int button_held(const panel_button_t *b)
+{
+  if( b == mouse_button )
+    return 1;
+  for(int sc=0; sc<SDL_NUM_SCANCODES; ++sc)
+    if( key_held[sc] == b )
+      return 1;
+  return 0;
+}
+
 static void key_button_release(SDL_Scancode sc)
 {
   panel_button_t *b = key_held[sc];
   if( b ) {
     key_held[sc] = NULL;
-    b->release_pending = 1; // after MIN_PRESS_MS (see EMU_PANEL_Poll)
+    if( !button_held(b) )
+      b->release_pending = 1; // after MIN_PRESS_MS (see EMU_PANEL_Poll)
   }
 }
 
@@ -792,6 +805,7 @@ static void keys_release_all(void)
   for(int sc=0; sc<SDL_NUM_SCANCODES; ++sc)
     key_button_release((SDL_Scancode)sc);
   fast_by_shift = 0;
+  shift_alone = 0;
 }
 
 static void key_down(const SDL_KeyboardEvent *k, u32 t)
@@ -799,6 +813,10 @@ static void key_down(const SDL_KeyboardEvent *k, u32 t)
   SDL_Scancode sc = k->keysym.scancode;
   SDL_Keymod mod = SDL_GetModState();
   int shift = (mod & KMOD_SHIFT) != 0, ctrl = (mod & KMOD_CTRL) != 0;
+  int is_shift = (sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT);
+
+  if( !is_shift )
+    shift_alone = 0; // Shift is used for a combination
 
   // encoders: key repeat turns further
   switch( sc ) {
@@ -820,9 +838,14 @@ static void key_down(const SDL_KeyboardEvent *k, u32 t)
     return;
   }
 
-  // Shift alone = FAST; released again if Shift is used for a combination
-  if( sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ) {
-    if( !fast_by_shift ) {
+  // Shift = FAST. The FAST button is either held (momentary) or toggles
+  // with each press (MBSEQ_HW.V4: BUTTON_BEH FAST, toggle by default).
+  // Momentary: held with Shift, released if Shift is used for a combination.
+  // Toggle: only a Shift tap (no other key in between) presses FAST, so that
+  // Shift+F1 or ? don't switch the fast mode.
+  if( is_shift ) {
+    shift_alone = 1;
+    if( !seq_hwcfg_button_beh.fast && !fast_by_shift ) {
       fast_by_shift = 1;
       key_button_press(sc, button_by_label("Fast"), t);
     }
@@ -891,13 +914,18 @@ static void text_input(const char *text)
   }
 }
 
-static void key_up(const SDL_KeyboardEvent *k)
+static void key_up(const SDL_KeyboardEvent *k, u32 t)
 {
   SDL_Scancode sc = k->keysym.scancode;
   if( sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ) {
     fast_by_shift = 0;
     key_button_release(SDL_SCANCODE_LSHIFT);
     key_button_release(SDL_SCANCODE_RSHIFT);
+    if( seq_hwcfg_button_beh.fast && shift_alone ) { // toggle mode: tap
+      key_button_press(sc, button_by_label("Fast"), t);
+      key_button_release(sc); // released after MIN_PRESS_MS
+    }
+    shift_alone = 0;
     return;
   }
   key_button_release(sc);
@@ -918,7 +946,7 @@ static void draw_help(void)
     "Left / Right   Datawheel",
     "Up / Down      Up / Down",
     "+ / -          Tempo",
-    "Shift          Fast (held)",
+    "Shift          Fast (tap; held if momentary)",
     "Ctrl+C/Ctrl+V  Copy / Paste",
     "Del            Clear",
     "",
@@ -1016,7 +1044,7 @@ s32 EMU_PANEL_Poll(void)
       break;
 
     case SDL_KEYUP:
-      key_up(&ev.key);
+      key_up(&ev.key, t);
       break;
 
     case SDL_TEXTINPUT:
@@ -1045,8 +1073,10 @@ s32 EMU_PANEL_Poll(void)
     case SDL_MOUSEBUTTONUP:
       if( ev.button.button == SDL_BUTTON_LEFT ) {
         if( mouse_button ) {
-          mouse_button->release_pending = 1; // released below after MIN_PRESS_MS
+          panel_button_t *b = mouse_button;
           mouse_button = NULL;
+          if( !button_held(b) ) // not held by a key
+            b->release_pending = 1; // released below after MIN_PRESS_MS
         }
         drag_encoder = NULL;
       }

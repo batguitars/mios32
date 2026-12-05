@@ -16,8 +16,10 @@ LCD       =     $(MIOS32_LCD)
 
 include core/sources.mk
 
-THUMB_SOURCE    = $(SEQ_CORE_SOURCE) \
-		mios32/tasks.c
+# same order as before sources.mk existed (keeps the firmware binary identical)
+THUMB_SOURCE    = core/app.c \
+		mios32/tasks.c \
+		$(filter-out core/app.c,$(SEQ_CORE_SOURCE))
 
 # (following source stubs not relevant for Cortex M3 derivatives)
 THUMB_AS_SOURCE =

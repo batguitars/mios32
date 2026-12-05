@@ -25,6 +25,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -35,17 +36,24 @@
 
 #include "emu_sd.h"
 
-#define NUM_HANDLES 256
+// The firmware doesn't close files it has read (modules/file reopens them
+// later with FILE_ReadReOpen()), so a handle must stay valid as long as
+// possible: the table grows instead of recycling entries. A FIL refers to
+// an entry by index + generation (16 bits each, in FIL.dir_ptr); only when
+// all 65535 entries are in use the least recently used one is recycled.
+#define MIN_HANDLES 256
+#define MAX_HANDLES 0xffff
 
 typedef struct {
-  char path[PATH_MAX];
+  char *path;
   u8 in_use;
   u8 writable;
   u16 gen;
   unsigned long last_use;
 } emu_handle_t;
 
-static emu_handle_t handles[NUM_HANDLES];
+static emu_handle_t *handles;   // only accessed with handle_mutex taken
+static int num_handles;
 static unsigned long handle_use_ctr;
 static pthread_mutex_t handle_mutex = PTHREAD_MUTEX_INITIALIZER;
 
@@ -55,9 +63,9 @@ static FATFS *mounted_fs;
 /////////////////////////////////////////////////////////////////////////////
 // handle <-> FIL.dir_ptr
 /////////////////////////////////////////////////////////////////////////////
-static void handle_store(FIL *fp, int ix)
+static void handle_store(FIL *fp, int ix, u16 gen)
 {
-  fp->dir_ptr = (BYTE *)(uintptr_t)(((uintptr_t)handles[ix].gen << 16) | (uintptr_t)(ix + 1));
+  fp->dir_ptr = (BYTE *)(uintptr_t)(((uintptr_t)gen << 16) | (uintptr_t)(ix + 1));
 }
 
 // copies the host path of the FIL into path; returns handle index or -1
@@ -68,12 +76,9 @@ static int handle_get(FIL *fp, char *path, int *writable)
   u16 gen = (u16)(v >> 16);
   int status = -1;
 
-  if( ix < 0 || ix >= NUM_HANDLES )
-    return -1;
-
   pthread_mutex_lock(&handle_mutex);
-  if( handles[ix].in_use && handles[ix].gen == gen ) {
-    strcpy(path, handles[ix].path);
+  if( ix >= 0 && ix < num_handles && handles[ix].in_use && handles[ix].gen == gen ) {
+    snprintf(path, PATH_MAX, "%s", handles[ix].path);
     *writable = handles[ix].writable;
     handles[ix].last_use = ++handle_use_ctr;
     status = ix;
@@ -83,41 +88,64 @@ static int handle_get(FIL *fp, char *path, int *writable)
   return status;
 }
 
-static int handle_alloc(const char *path, int writable)
+// returns the index (and generation in *gen), or -1 if out of memory
+static int handle_alloc(const char *path, int writable, u16 *gen)
 {
   int i, ix = -1;
 
   pthread_mutex_lock(&handle_mutex);
 
   // same file + mode: share the entry (the position is stored in FIL)
-  for(i=0; i<NUM_HANDLES; ++i)
+  for(i=0; i<num_handles; ++i)
     if( handles[i].in_use && handles[i].writable == writable && strcmp(handles[i].path, path) == 0 ) {
       ix = i;
       break;
     }
 
   if( ix < 0 ) {
-    for(i=0; i<NUM_HANDLES; ++i)
+    for(i=0; i<num_handles; ++i)
       if( !handles[i].in_use ) {
         ix = i;
         break;
       }
   }
 
-  if( ix < 0 ) { // recycle least recently used handle
+  if( ix < 0 && num_handles < MAX_HANDLES ) { // grow
+    int n = num_handles ? num_handles * 2 : MIN_HANDLES;
+    if( n > MAX_HANDLES )
+      n = MAX_HANDLES;
+    emu_handle_t *h = realloc(handles, n * sizeof(emu_handle_t));
+    if( h ) {
+      memset(&h[num_handles], 0, (n - num_handles) * sizeof(emu_handle_t));
+      handles = h;
+      ix = num_handles;
+      num_handles = n;
+    }
+  }
+
+  if( ix < 0 && num_handles ) { // all in use: recycle least recently used handle
     ix = 0;
-    for(i=1; i<NUM_HANDLES; ++i)
+    for(i=1; i<num_handles; ++i)
       if( handles[i].last_use < handles[ix].last_use )
         ix = i;
   }
 
-  if( !handles[ix].in_use || strcmp(handles[ix].path, path) != 0 || handles[ix].writable != writable ) {
-    ++handles[ix].gen; // invalidates FILs which still refer to the previous file
-    snprintf(handles[ix].path, sizeof(handles[ix].path), "%s", path);
-    handles[ix].writable = writable;
-    handles[ix].in_use = 1;
+  if( ix >= 0 ) {
+    if( !handles[ix].in_use || strcmp(handles[ix].path, path) != 0 || handles[ix].writable != writable ) {
+      char *p = strdup(path);
+      if( !p ) {
+        pthread_mutex_unlock(&handle_mutex);
+        return -1;
+      }
+      ++handles[ix].gen; // invalidates FILs which still refer to the previous file
+      free(handles[ix].path);
+      handles[ix].path = p;
+      handles[ix].writable = writable;
+      handles[ix].in_use = 1;
+    }
+    handles[ix].last_use = ++handle_use_ctr;
+    *gen = handles[ix].gen;
   }
-  handles[ix].last_use = ++handle_use_ctr;
 
   pthread_mutex_unlock(&handle_mutex);
 
@@ -243,14 +271,16 @@ FRESULT f_open(FIL *fp, const XCHAR *path, BYTE mode)
   if( stat(host_path, &st) < 0 )
     return errno_to_fresult(errno);
 
-  ix = handle_alloc(host_path, (mode & FA_WRITE) ? 1 : 0);
+  u16 gen;
+  if( (ix = handle_alloc(host_path, (mode & FA_WRITE) ? 1 : 0, &gen)) < 0 )
+    return FR_INT_ERR; // out of memory
 
   fp->fs = mounted_fs;
   fp->id = mounted_fs ? mounted_fs->id : 0;
   fp->flag = mode & (FA_READ | FA_WRITE);
   fp->fptr = 0;
   fp->fsize = (DWORD)st.st_size;
-  handle_store(fp, ix);
+  handle_store(fp, ix, gen);
 
   return FR_OK;
 }
