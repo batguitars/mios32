@@ -4,23 +4,25 @@ MIDIbox SEQ V4 - Linux emulation
 Runs the unmodified firmware core (../core) as a Linux program. The MIOS32
 hardware layer is replaced by ./emu (based on the MacOS emulation in ../macos).
 
-Status: Phase 1 (headless emulation)
+Status: Phase 2 (SDL2 front panel)
   done:    real-time task threads, BPM timer, ALSA MIDI, SD Card directory,
-           MBSEQ terminal on stdin/stdout, LCD output on stdout
-  next:    Phase 2 SDL2 front panel, Phase 3 virtual 16x4 BLM and TPD
+           MBSEQ terminal on stdin/stdout, SDL2 front panel
+  next:    Phase 3 virtual 16x4 BLM and TPD
 
 Requirements:
-  gcc/g++, make, pkg-config, libasound2-dev
+  gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
 
 Build and test:
   make                                 -> build/mbseq_emu
   make check                           -> headless self-tests (see below)
+  make check-gui                       -> front panel test (invisible window)
   make SANITIZE=address,undefined check
   make SANITIZE=thread                 -> build-thread/mbseq_emu
   make V=1                             -> show full compiler command lines
 
 Run:
-  ./build/mbseq_emu [--sd DIR] [--lcd] [--timing] [--quiet] [--no-midi]
+  ./build/mbseq_emu [--sd DIR] [--headless] [--scale N] [--lcd] [--timing]
+                    [--quiet] [--no-midi] [--screenshot FILE]
   ./build/mbseq_emu --help
 
   SD Card: a directory, default ~/.local/share/mbseq-emu/sd (created).
@@ -35,6 +37,13 @@ Run:
              IN1/OUT1..IN4/OUT4 = MBSEQ ports IN1..4/OUT1..4
            Connect with aconnect, qjackctl, etc.
 
+  Panel:   left click = press while held, right click = latch/unlatch
+           (e.g. hold SELECT while clicking GP buttons), mouse wheel or
+           drag = turn an encoder. Buttons and LEDs follow the firmware's
+           hardware config (incl. MBSEQ_HW.V4); buttons outside the
+           scanned SR chain are greyed out. Without a display the
+           emulator continues headless.
+
   Terminal: lines typed on stdin go to the MBSEQ terminal ("help", "play",
            "stop", "tracks", "sessions", ...); debug messages go to stdout.
 
@@ -48,7 +57,9 @@ Self-tests ("make check"):
   2. empty SD directory: create a session like the UI would, check the files
   3. same directory again: session must load (64 patterns in bank 1), then
      play 2 seconds via the terminal: notes and MIDI clocks must be sent
-  Tests run deterministically in one thread (timers advanced by the 1 mS tick).
+  4. (check-gui) clicks MUTE/EDIT and turns the BPM encoder with synthetic
+     SDL mouse events while the real threads run
+  Tests 1-3 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:
   Makefile          host build; the core source list comes from ../core/sources.mk,
@@ -59,6 +70,8 @@ Files:
   emu/emu_timer.c   MIOS32_TIMER (BPM clock) as threads with absolute deadlines
   emu/emu_rtos.c    FreeRTOS/IRQ/mutex replacements (recursive pthread mutexes)
   emu/emu_srio.c    emulated SRIO chain
+  emu/emu_input.c   buttons -> DIN chain, encoder increments -> RT thread
+  emu/emu_panel.c   SDL2 front panel (redraws only on changes)
   emu/emu_midi.c    ALSA sequencer ports, debug output, terminal input
   emu/emu_sd_fatfs.c  FatFs API on a host directory (replaces ff.c)
   emu/emu_sd_posix.c  case insensitive paths, 8.3 listings, SD root sandbox

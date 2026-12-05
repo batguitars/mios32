@@ -37,9 +37,29 @@ extern void EMU_TIMER_Stop(void);
 extern u32  EMU_TIMER_ResyncsGet(void);
 
 // emu_lcd.cpp
+#define EMU_LCD_NUM     2
+#define EMU_LCD_COLUMNS 40
+#define EMU_LCD_LINES   2
 extern void EMU_LCD_Setup(void);
 extern s32  EMU_LCD_LineGet(u8 device, u8 line, char *str);
 extern void EMU_LCD_Dump(FILE *f);
+extern s32  EMU_LCD_GlyphGet(u8 device, u8 line, u8 column, u8 rows[8]);
+extern void EMU_LCD_FontGlyphGet(u8 c, u8 rows[8]);
+extern void EMU_LCD_ColorsGet(u8 device, u8 bg[3], u8 fg[3]);
+
+// emu_input.c
+extern s32  EMU_INPUT_ButtonSet(u32 pin, int pressed);
+extern s32  EMU_INPUT_ButtonAvailable(u32 pin);
+extern s32  EMU_INPUT_EncoderAdd(u32 encoder, s32 incrementer);
+extern void EMU_INPUT_RTHook(void);
+
+// emu_panel.c (SDL2 front panel)
+extern s32  EMU_PANEL_Init(int scale);
+extern s32  EMU_PANEL_Poll(void);              // < 0: window closed
+extern void EMU_PANEL_Render(void);
+extern s32  EMU_PANEL_Screenshot(const char *bmp_path);
+extern void EMU_PANEL_Exit(void);
+extern s32  EMU_PANEL_TestEventPush(const char *label, int is_encoder, int value, int phase);
 
 #ifdef __cplusplus
 }

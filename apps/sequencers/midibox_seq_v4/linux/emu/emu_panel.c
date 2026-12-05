@@ -1,0 +1,823 @@
+// $Id$
+/*
+ * Linux emulation: SDL2 front panel
+ *
+ * Draws the two 2x40 LCDs, the 16 GP encoders with buttons and dual-colour
+ * LEDs, the datawheel, the BPM encoder and the control buttons with LEDs.
+ *
+ * Buttons and LEDs are looked up at runtime in the firmware's hardware
+ * configuration (seq_hwcfg_button / seq_hwcfg_led, set up by seq_hwcfg.c
+ * and optionally changed by MBSEQ_HW.V4). A button whose DIN pin is not
+ * inside the scanned SR chain is drawn greyed out and does nothing.
+ *
+ * Mouse:
+ *   left button on a button     press while held
+ *   right button on a button    latch / unlatch (to hold e.g. SELECT or FAST
+ *                               while clicking another button)
+ *   wheel over an encoder       turn (one step per notch)
+ *   drag an encoder up/down     turn
+ *
+ * Runs in the main thread; the firmware runs in the task threads. LEDs and
+ * LCD contents are read without locking (display only, like the hardware
+ * which samples the shift registers asynchronously).
+ */
+
+#include <stdio.h>
+#include <string.h>
+#include <math.h>
+#include <time.h>
+
+#include <SDL.h>
+
+#include <mios32.h>
+#include "seq_hwcfg.h"
+#include "tasks.h"
+
+#include "emu.h"
+
+extern volatile u8 mios32_srio_dout[MIOS32_SRIO_NUM_DOUT_PAGES][MIOS32_SRIO_NUM_SR];
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Geometry (logical pixels; the window can be resized, it is scaled)
+/////////////////////////////////////////////////////////////////////////////
+
+#define LCD_DOT        2                     // size of one LCD pixel
+#define LCD_CHAR_W     (6*LCD_DOT)           // 5 dots + gap
+#define LCD_CHAR_H     (9*LCD_DOT)           // 8 dots + gap
+#define LCD_BORDER     8
+#define LCD_W          (2*LCD_BORDER + EMU_LCD_COLUMNS*LCD_CHAR_W)
+#define LCD_H          (2*LCD_BORDER + EMU_LCD_LINES*LCD_CHAR_H)
+#define LCD_GAP        24
+#define MARGIN_X       40
+#define LCD_Y          24
+
+#define COL_PITCH      (5*LCD_CHAR_W)        // one GP column = 5 LCD characters
+#define BTN_W          52
+#define BTN_H          28
+#define ENC_R          17
+#define WHEEL_R        34
+
+#define GP_ENC_Y       (LCD_Y + LCD_H + 44)
+#define GP_LED_Y       (GP_ENC_Y + ENC_R + 16)
+#define GP_BTN_Y       (GP_LED_Y + 12)
+#define ROW_Y(r)       (GP_BTN_Y + BTN_H + 64 + (r)*58)
+
+#define PANEL_W        (2*MARGIN_X + 2*LCD_W + LCD_GAP)
+#define PANEL_H        (ROW_Y(3) + 16)
+
+// x centre of column 0..15 (aligned with the GP encoders below the LCDs)
+static int col_x(float col)
+{
+  int lcd = col >= 8 ? 1 : 0;
+  return MARGIN_X + lcd*(LCD_W + LCD_GAP) + LCD_BORDER + (int)((col - lcd*8) * COL_PITCH) + COL_PITCH/2;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Panel elements
+/////////////////////////////////////////////////////////////////////////////
+
+typedef struct {
+  const char *label;
+  const u16 *din;    // &seq_hwcfg_button.xxx
+  const u16 *led;    // &seq_hwcfg_led.xxx or NULL
+  float col;
+  int row;           // -1: GP button row, 0..2: control rows
+  int gp;            // GP button number (0..15) for the GP LED, else -1
+  // state
+  SDL_Rect rect;
+  int pressed;       // currently held by the mouse
+  int latched;       // held by right click
+  u32 press_ms;
+  int release_pending;
+} panel_button_t;
+
+typedef struct {
+  const char *label;
+  u32 encoder;       // 0 = datawheel, 1..16 = GP, 17 = BPM
+  int x, y, r;
+  float angle;       // visual feedback
+} panel_encoder_t;
+
+#define B(label, field, ledfield, col, row) \
+  { label, &seq_hwcfg_button.field, ledfield, col, row, -1 }
+
+static panel_button_t buttons[] = {
+  // row 0
+  B("Group1", group[0], &seq_hwcfg_led.group[0], 0, 0),
+  B("Group2", group[1], &seq_hwcfg_led.group[1], 1, 0),
+  B("Group3", group[2], &seq_hwcfg_led.group[2], 2, 0),
+  B("Group4", group[3], &seq_hwcfg_led.group[3], 3, 0),
+  B("Edit",   edit,     &seq_hwcfg_led.edit,     4, 0),
+  B("Mute",   mute,     &seq_hwcfg_led.mute,     5, 0),
+  B("Pattern",pattern,  &seq_hwcfg_led.pattern,  6, 0),
+  B("Song",   song,     &seq_hwcfg_led.song,     7, 0),
+  B("Utility",utility,  &seq_hwcfg_led.utility,  8, 0),
+  B("Copy",   copy,     &seq_hwcfg_led.copy,     9, 0),
+  B("Paste",  paste,    &seq_hwcfg_led.paste,   10, 0),
+  B("Clear",  clear,    &seq_hwcfg_led.clear,   11, 0),
+  B("Menu",   menu,     &seq_hwcfg_led.menu,    12, 0),
+  B("Select", select,   &seq_hwcfg_led.select,  13, 0),
+  B("Exit",   exit,     &seq_hwcfg_led.exit,    14, 0),
+  // row 1
+  B("Track1", track[0], &seq_hwcfg_led.track[0], 0, 1),
+  B("Track2", track[1], &seq_hwcfg_led.track[1], 1, 1),
+  B("Track3", track[2], &seq_hwcfg_led.track[2], 2, 1),
+  B("Track4", track[3], &seq_hwcfg_led.track[3], 3, 1),
+  B("Solo",   solo,     &seq_hwcfg_led.solo,     4, 1),
+  B("Fast",   fast,     &seq_hwcfg_led.fast,     5, 1),
+  B("All",    all,      &seq_hwcfg_led.all,      6, 1),
+  B("StepVw", step_view,&seq_hwcfg_led.step_view,7, 1),
+  B("Scrub",  scrub,    &seq_hwcfg_led.scrub,    8, 1),
+  B("Metro",  metronome,&seq_hwcfg_led.metronome,9, 1),
+  B("Tempo",  tempo_preset,&seq_hwcfg_led.tempo_preset,10, 1),
+  B("Up",     up,       &seq_hwcfg_led.up,      14, 1),
+  // row 2
+  B("Par A",  par_layer[0], &seq_hwcfg_led.par_layer[0], 0, 2),
+  B("Par B",  par_layer[1], &seq_hwcfg_led.par_layer[1], 1, 2),
+  B("Par C",  par_layer[2], &seq_hwcfg_led.par_layer[2], 2, 2),
+  B("ParSel", par_layer_sel,&seq_hwcfg_led.par_layer_sel,3, 2),
+  B("Trg A",  trg_layer[0], &seq_hwcfg_led.trg_layer[0], 4, 2),
+  B("Trg B",  trg_layer[1], &seq_hwcfg_led.trg_layer[1], 5, 2),
+  B("Trg C",  trg_layer[2], &seq_hwcfg_led.trg_layer[2], 6, 2),
+  B("TrgSel", trg_layer_sel,&seq_hwcfg_led.trg_layer_sel,7, 2),
+  B("TrkSel", track_sel,    &seq_hwcfg_led.track_sel,    8, 2),
+  B("Rew",    rew,      &seq_hwcfg_led.rew,      9, 2),
+  B("Fwd",    fwd,      &seq_hwcfg_led.fwd,     10, 2),
+  B("Stop",   stop,     &seq_hwcfg_led.stop,    11, 2),
+  B("Pause",  pause,    &seq_hwcfg_led.pause,   12, 2),
+  B("Play",   play,     &seq_hwcfg_led.play,    13, 2),
+  B("Down",   down,     &seq_hwcfg_led.down,    14, 2),
+};
+#define NUM_BUTTONS ((int)(sizeof(buttons)/sizeof(buttons[0])))
+
+static panel_button_t gp_buttons[16];
+static panel_encoder_t encoders[18];
+
+static SDL_Window *window;
+static SDL_Renderer *renderer;
+static int panel_ready;
+
+// textures: drawing thousands of small rectangles per frame would take CPU
+// time away from the sequencer threads
+static SDL_Texture *font_tex;               // 16x16 glyphs of 6x8 pixels, white
+static SDL_Texture *lcd_tex[EMU_LCD_NUM];   // streaming, LCD_W x LCD_H
+#define NUM_CIRCLES 8
+static struct { int r; SDL_Texture *tex; } circles[NUM_CIRCLES];
+
+// mouse interaction
+static panel_button_t *mouse_button;     // button held by the left mouse button
+static panel_encoder_t *drag_encoder;
+static int drag_last_y;
+static int mouse_x = -1, mouse_y = -1; // last position (logical coordinates)
+
+#define MIN_PRESS_MS 30  // a click must survive at least one SRIO scan + debouncing
+
+
+static u32 now_ms(void)
+{
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (u32)(t.tv_sec * 1000 + t.tv_nsec / 1000000);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Drawing helpers
+/////////////////////////////////////////////////////////////////////////////
+
+static void color(u8 r, u8 g, u8 b)
+{
+  SDL_SetRenderDrawColor(renderer, r, g, b, 255);
+}
+
+static void fill_rect(int x, int y, int w, int h)
+{
+  SDL_Rect rc = { x, y, w, h };
+  SDL_RenderFillRect(renderer, &rc);
+}
+
+// white anti-aliased disc, cached per radius, tinted with the draw colour
+static SDL_Texture *circle_texture(int r)
+{
+  int i;
+  for(i=0; i<NUM_CIRCLES && circles[i].tex; ++i)
+    if( circles[i].r == r )
+      return circles[i].tex;
+  if( i >= NUM_CIRCLES )
+    return NULL;
+
+  int size = 2*r + 2;
+  SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, size, size, 32, SDL_PIXELFORMAT_ARGB8888);
+  if( !surf )
+    return NULL;
+  for(int y=0; y<size; ++y)
+    for(int x=0; x<size; ++x) {
+      // 4x4 supersampling
+      int cover = 0;
+      for(int sy=0; sy<4; ++sy)
+        for(int sx=0; sx<4; ++sx) {
+          float fx = x + (sx + 0.5f)/4 - (r + 1), fy = y + (sy + 0.5f)/4 - (r + 1);
+          if( fx*fx + fy*fy <= (float)(r*r) + r )
+            ++cover;
+        }
+      ((u32 *)((u8 *)surf->pixels + y*surf->pitch))[x] = ((u32)(cover*255/16) << 24) | 0xffffff;
+    }
+  circles[i].tex = SDL_CreateTextureFromSurface(renderer, surf);
+  circles[i].r = r;
+  SDL_FreeSurface(surf);
+  SDL_SetTextureBlendMode(circles[i].tex, SDL_BLENDMODE_BLEND);
+  return circles[i].tex;
+}
+
+static void fill_circle(int cx, int cy, int r)
+{
+  SDL_Texture *tex = circle_texture(r);
+  u8 cr, cg, cb, ca;
+  if( !tex )
+    return;
+  SDL_GetRenderDrawColor(renderer, &cr, &cg, &cb, &ca);
+  SDL_SetTextureColorMod(tex, cr, cg, cb);
+  SDL_Rect dst = { cx - r - 1, cy - r - 1, 2*r + 2, 2*r + 2 };
+  SDL_RenderCopy(renderer, tex, NULL, &dst);
+}
+
+// text with the 5x8 LCD font
+static int text_width(const char *s, int scale)
+{
+  return (int)strlen(s) * 6 * scale - scale;
+}
+
+static SDL_Texture *font_texture_create(void)
+{
+  u8 rows[8];
+  SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, 16*6, 16*8, 32, SDL_PIXELFORMAT_ARGB8888);
+  SDL_Texture *tex;
+  if( !surf )
+    return NULL;
+  SDL_FillRect(surf, NULL, 0x00ffffff);
+  for(int c=0; c<256; ++c) {
+    EMU_LCD_FontGlyphGet((u8)c, rows);
+    for(int row=0; row<8; ++row)
+      for(int col=0; col<5; ++col)
+        if( rows[row] & (0x10 >> col) ) {
+          SDL_Rect px = { (c % 16)*6 + col, (c / 16)*8 + row, 1, 1 };
+          SDL_FillRect(surf, &px, 0xffffffff);
+        }
+  }
+  tex = SDL_CreateTextureFromSurface(renderer, surf);
+  SDL_FreeSurface(surf);
+  if( tex )
+    SDL_SetTextureBlendMode(tex, SDL_BLENDMODE_BLEND);
+  return tex;
+}
+
+static void draw_text(const char *s, int x, int y, int scale)
+{
+  u8 cr, cg, cb, ca;
+  if( !font_tex )
+    return;
+  SDL_GetRenderDrawColor(renderer, &cr, &cg, &cb, &ca);
+  SDL_SetTextureColorMod(font_tex, cr, cg, cb);
+  for(; *s; ++s, x += 6*scale) {
+    u8 c = (u8)*s;
+    SDL_Rect src = { (c % 16)*6, (c / 16)*8, 6, 8 };
+    SDL_Rect dst = { x, y, 6*scale, 8*scale };
+    SDL_RenderCopy(renderer, font_tex, &src, &dst);
+  }
+}
+
+static void draw_text_centered(const char *s, int cx, int y, int scale)
+{
+  draw_text(s, cx - text_width(s, scale)/2, y, scale);
+}
+
+// -1: no LED, 0: off, 1: on
+static int led_get(u16 pin)
+{
+  if( pin >= 8*MIOS32_SRIO_NUM_SR )
+    return -1;
+  s32 v = MIOS32_DOUT_PinGet(pin);
+  return v < 0 ? -1 : v;
+}
+
+// GP LEDs: one SR for each 8 LEDs; sr is 1-based, 0 = disabled
+static int gp_led_get(u16 sr_l, u16 sr_r, int gp)
+{
+  u16 sr = (gp < 8) ? sr_l : sr_r;
+  if( !sr || sr > MIOS32_SRIO_NUM_SR )
+    return -1;
+  s32 v = MIOS32_DOUT_SRGet(sr-1);
+  return v < 0 ? -1 : ((v >> (gp & 7)) & 1);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Layout
+/////////////////////////////////////////////////////////////////////////////
+
+static void layout(void)
+{
+  for(int i=0; i<NUM_BUTTONS; ++i) {
+    panel_button_t *b = &buttons[i];
+    b->gp = -1;
+    b->rect.x = col_x(b->col) - BTN_W/2;
+    b->rect.y = ROW_Y(b->row);
+    b->rect.w = BTN_W;
+    b->rect.h = BTN_H;
+  }
+
+  for(int i=0; i<16; ++i) {
+    panel_button_t *b = &gp_buttons[i];
+    static char labels[16][4];
+    snprintf(labels[i], sizeof(labels[i]), "%d", i+1);
+    b->label = labels[i];
+    b->din = &seq_hwcfg_button.gp[i];
+    b->led = NULL;
+    b->col = i;
+    b->row = -1;
+    b->gp = i;
+    b->rect.x = col_x(i) - BTN_W/2;
+    b->rect.y = GP_BTN_Y;
+    b->rect.w = BTN_W;
+    b->rect.h = BTN_H;
+
+    encoders[1+i] = (panel_encoder_t){ NULL, 1+i, col_x(i), GP_ENC_Y, ENC_R, 0 };
+  }
+
+  // datawheel right of Up/Down, BPM encoder in row 1
+  encoders[0]  = (panel_encoder_t){ "Data", 0, col_x(15), (ROW_Y(1) + ROW_Y(2) + BTN_H)/2, WHEEL_R, 0 };
+  encoders[17] = (panel_encoder_t){ "BPM", 17, col_x(12), ROW_Y(1) + BTN_H/2, ENC_R, 0 };
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Rendering
+/////////////////////////////////////////////////////////////////////////////
+
+static void draw_lcd(int device, int x0, int y0)
+{
+  u8 bg[3], fg[3], rows[8];
+  void *pixels;
+  int pitch;
+
+  if( !lcd_tex[device] || SDL_LockTexture(lcd_tex[device], NULL, &pixels, &pitch) != 0 )
+    return;
+
+  EMU_LCD_ColorsGet(device, bg, fg);
+  u32 bg_px  = 0xff000000 | (bg[0] << 16) | (bg[1] << 8) | bg[2];
+  u32 fg_px  = 0xff000000 | (fg[0] << 16) | (fg[1] << 8) | fg[2];
+  // dimmed dots for "off" pixels, like a real LCD
+  u32 off_px = 0xff000000 | (((bg[0]*7 + fg[0])/8) << 16) | (((bg[1]*7 + fg[1])/8) << 8) | ((bg[2]*7 + fg[2])/8);
+
+  for(int y=0; y<LCD_H; ++y) {
+    u32 *line = (u32 *)((u8 *)pixels + y*pitch);
+    for(int x=0; x<LCD_W; ++x)
+      line[x] = bg_px;
+  }
+
+  for(int line=0; line<EMU_LCD_LINES; ++line)
+    for(int column=0; column<EMU_LCD_COLUMNS; ++column) {
+      EMU_LCD_GlyphGet(device, line, column, rows);
+      int cx = LCD_BORDER + column*LCD_CHAR_W;
+      int cy = LCD_BORDER + line*LCD_CHAR_H;
+      for(int row=0; row<8; ++row)
+        for(int col=0; col<5; ++col) {
+          u32 px = (rows[row] & (0x10 >> col)) ? fg_px : off_px;
+          // dot with a 1 pixel gap
+          for(int dy=0; dy<LCD_DOT - (LCD_DOT > 1); ++dy) {
+            u32 *p = (u32 *)((u8 *)pixels + (cy + row*LCD_DOT + dy)*pitch) + cx + col*LCD_DOT;
+            for(int dx=0; dx<LCD_DOT - (LCD_DOT > 1); ++dx)
+              p[dx] = px;
+          }
+        }
+    }
+
+  SDL_UnlockTexture(lcd_tex[device]);
+  SDL_Rect dst = { x0, y0, LCD_W, LCD_H };
+  SDL_RenderCopy(renderer, lcd_tex[device], NULL, &dst);
+}
+
+static void draw_led(int cx, int cy, int state, u8 r, u8 g, u8 b)
+{
+  if( state < 0 )
+    return;
+  color(40, 40, 40);
+  fill_circle(cx, cy, 5);
+  if( state )
+    color(r, g, b);
+  else
+    color(r/5, g/5, b/5);
+  fill_circle(cx, cy, 4);
+}
+
+static void draw_button(panel_button_t *b)
+{
+  int available = EMU_INPUT_ButtonAvailable(*b->din);
+  int down = b->pressed || b->latched;
+
+  if( !available )
+    color(45, 45, 48);
+  else if( down )
+    color(150, 150, 160);
+  else
+    color(95, 95, 105);
+  SDL_RenderFillRect(renderer, &b->rect);
+
+  if( b->latched ) {
+    color(240, 200, 60);
+    SDL_RenderDrawRect(renderer, &b->rect);
+  }
+
+  if( available )
+    color(down ? 20 : 235, down ? 20 : 235, down ? 20 : 235);
+  else
+    color(90, 90, 90);
+  draw_text_centered(b->label, b->rect.x + b->rect.w/2, b->rect.y + (b->rect.h - 8)/2, 1);
+
+  // LED above the button
+  if( b->led )
+    draw_led(b->rect.x + b->rect.w/2, b->rect.y - 9, led_get(*b->led), 255, 60, 40);
+}
+
+static void draw_encoder(panel_encoder_t *e)
+{
+  color(25, 25, 28);
+  fill_circle(e->x, e->y, e->r + 2);
+  color(70, 70, 78);
+  fill_circle(e->x, e->y, e->r);
+
+  // indicator
+  float a = e->angle - (float)M_PI/2;
+  color(230, 230, 230);
+  SDL_RenderDrawLine(renderer, e->x + (int)(cosf(a)*e->r*0.3f), e->y + (int)(sinf(a)*e->r*0.3f),
+                               e->x + (int)(cosf(a)*(e->r-2)),    e->y + (int)(sinf(a)*(e->r-2)));
+
+  if( e->label ) {
+    color(200, 200, 200);
+    draw_text_centered(e->label, e->x, e->y + e->r + 6, 1);
+  }
+}
+
+static void render_frame(void)
+{
+  color(32, 33, 38);
+  SDL_RenderClear(renderer);
+
+  for(int d=0; d<EMU_LCD_NUM; ++d)
+    draw_lcd(d, MARGIN_X + d*(LCD_W + LCD_GAP), LCD_Y);
+
+  // beat LED top right of the right LCD
+  color(200, 200, 200);
+  draw_text("Beat", PANEL_W - MARGIN_X - 22, LCD_Y - 16, 1);
+  draw_led(PANEL_W - MARGIN_X - 30, LCD_Y - 12, led_get(seq_hwcfg_led.beat), 60, 255, 60);
+
+  // GP section
+  for(int i=0; i<16; ++i) {
+    draw_encoder(&encoders[1+i]);
+    // dual colour LED: 1st colour green, 2nd colour red, both = yellow
+    int g = gp_led_get(seq_hwcfg_led.gp_dout_l_sr,  seq_hwcfg_led.gp_dout_r_sr,  i);
+    int r = gp_led_get(seq_hwcfg_led.gp_dout_l2_sr, seq_hwcfg_led.gp_dout_r2_sr, i);
+    if( g >= 0 || r >= 0 ) {
+      int on = (g > 0) || (r > 0);
+      u8 cr = (r > 0) ? 255 : (on ? 0 : 255);
+      u8 cg = (g > 0) ? 230 : (on ? 0 : 230);
+      draw_led(col_x(i), GP_LED_Y, on, on ? cr : 120, on ? cg : 110, on ? 40 : 40);
+    }
+    draw_button(&gp_buttons[i]);
+  }
+
+  // separator
+  color(55, 56, 62);
+  fill_rect(MARGIN_X, GP_BTN_Y + BTN_H + 26, PANEL_W - 2*MARGIN_X, 2);
+
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    draw_button(&buttons[i]);
+
+  draw_encoder(&encoders[0]);
+  draw_encoder(&encoders[17]);
+}
+
+// everything the picture depends on; a frame is only drawn when it changes
+// (saves most of the CPU time: while playing the LEDs change ~10 times per second)
+typedef struct {
+  u8 lcd[EMU_LCD_NUM][EMU_LCD_LINES][EMU_LCD_COLUMNS][8];
+  u8 dout[MIOS32_SRIO_NUM_SR];
+  u8 buttons[NUM_BUTTONS + 16];
+  float enc_angle[18];
+} panel_snapshot_t;
+
+static panel_snapshot_t snapshot_prev;
+static int redraw_request = 1;
+
+static void snapshot_take(panel_snapshot_t *snap)
+{
+  memset(snap, 0, sizeof(*snap));
+  // the firmware writes the LCDs under MUTEX_LCD (seq_lcd.c): no torn characters
+  TASKS_LCDSemaphoreTake();
+  for(int d=0; d<EMU_LCD_NUM; ++d)
+    for(int y=0; y<EMU_LCD_LINES; ++y)
+      for(int x=0; x<EMU_LCD_COLUMNS; ++x)
+        EMU_LCD_GlyphGet(d, y, x, snap->lcd[d][y][x]);
+  TASKS_LCDSemaphoreGive();
+  for(int sr=0; sr<MIOS32_SRIO_NUM_SR; ++sr)
+    snap->dout[sr] = mios32_srio_dout[0][sr];
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    snap->buttons[i] = buttons[i].pressed | (buttons[i].latched << 1) | (EMU_INPUT_ButtonAvailable(*buttons[i].din) << 2);
+  for(int i=0; i<16; ++i)
+    snap->buttons[NUM_BUTTONS+i] = gp_buttons[i].pressed | (gp_buttons[i].latched << 1) | (EMU_INPUT_ButtonAvailable(*gp_buttons[i].din) << 2);
+  for(int i=0; i<18; ++i)
+    snap->enc_angle[i] = encoders[i].angle;
+}
+
+void EMU_PANEL_Render(void)
+{
+  static panel_snapshot_t snap;
+
+  if( !panel_ready )
+    return;
+
+  snapshot_take(&snap);
+  if( !redraw_request && memcmp(&snap, &snapshot_prev, sizeof(snap)) == 0 )
+    return;
+  snapshot_prev = snap;
+  redraw_request = 0;
+
+  render_frame();
+  SDL_RenderPresent(renderer);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Input
+/////////////////////////////////////////////////////////////////////////////
+
+static panel_button_t *button_at(int x, int y)
+{
+  SDL_Point p = { x, y };
+  for(int i=0; i<16; ++i)
+    if( SDL_PointInRect(&p, &gp_buttons[i].rect) )
+      return &gp_buttons[i];
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    if( SDL_PointInRect(&p, &buttons[i].rect) )
+      return &buttons[i];
+  return NULL;
+}
+
+static panel_encoder_t *encoder_at(int x, int y)
+{
+  for(int i=0; i<18; ++i) {
+    panel_encoder_t *e = &encoders[i];
+    int dx = x - e->x, dy = y - e->y;
+    if( dx*dx + dy*dy <= (e->r+4)*(e->r+4) )
+      return e;
+  }
+  return NULL;
+}
+
+static void button_update_pin(panel_button_t *b)
+{
+  EMU_INPUT_ButtonSet(*b->din, b->pressed || b->latched);
+}
+
+static void encoder_turn(panel_encoder_t *e, int inc)
+{
+  EMU_INPUT_EncoderAdd(e->encoder, inc);
+  e->angle += inc * (float)(2*M_PI/24);
+}
+
+// with SDL_RenderSetLogicalSize mouse coordinates are already logical
+s32 EMU_PANEL_Poll(void)
+{
+  SDL_Event ev;
+  u32 t = now_ms();
+
+  if( !panel_ready )
+    return 0;
+
+  while( SDL_PollEvent(&ev) ) {
+    switch( ev.type ) {
+    case SDL_QUIT:
+      return -1;
+
+    case SDL_WINDOWEVENT:
+      redraw_request = 1; // exposed, resized, ...
+      break;
+
+    case SDL_MOUSEBUTTONDOWN: {
+      panel_button_t *b = button_at(ev.button.x, ev.button.y);
+      panel_encoder_t *e;
+      if( b && EMU_INPUT_ButtonAvailable(*b->din) ) {
+        if( ev.button.button == SDL_BUTTON_LEFT ) {
+          b->pressed = 1;
+          b->press_ms = t;
+          b->release_pending = 0;
+          mouse_button = b;
+        } else if( ev.button.button == SDL_BUTTON_RIGHT ) {
+          b->latched = !b->latched;
+        }
+        button_update_pin(b);
+      } else if( ev.button.button == SDL_BUTTON_LEFT && (e = encoder_at(ev.button.x, ev.button.y)) ) {
+        drag_encoder = e;
+        drag_last_y = ev.button.y;
+      }
+    } break;
+
+    case SDL_MOUSEBUTTONUP:
+      if( ev.button.button == SDL_BUTTON_LEFT ) {
+        if( mouse_button ) {
+          mouse_button->release_pending = 1; // released below after MIN_PRESS_MS
+          mouse_button = NULL;
+        }
+        drag_encoder = NULL;
+      }
+      break;
+
+    case SDL_MOUSEMOTION:
+      mouse_x = ev.motion.x;
+      mouse_y = ev.motion.y;
+      if( drag_encoder ) {
+        int steps = (drag_last_y - ev.motion.y) / 6;
+        if( steps ) {
+          encoder_turn(drag_encoder, steps);
+          drag_last_y -= steps * 6;
+        }
+      }
+      break;
+
+    case SDL_MOUSEWHEEL: {
+      panel_encoder_t *e = encoder_at(mouse_x, mouse_y);
+      int inc = ev.wheel.y;
+      if( ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED )
+        inc = -inc;
+      if( e && inc )
+        encoder_turn(e, inc);
+    } break;
+    }
+  }
+
+  // delayed releases
+  panel_button_t *all[2] = { buttons, gp_buttons };
+  int num[2] = { NUM_BUTTONS, 16 };
+  for(int k=0; k<2; ++k)
+    for(int i=0; i<num[k]; ++i) {
+      panel_button_t *b = &all[k][i];
+      if( b->release_pending && (u32)(t - b->press_ms) >= MIN_PRESS_MS ) {
+        b->release_pending = 0;
+        b->pressed = 0;
+        button_update_pin(b);
+      }
+    }
+
+  return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Synthetic mouse events for the panel test (emu_main.c: --panel-test)
+// what: "button:<label>" (left click) or "wheel:<encoder>:<steps>"
+/////////////////////////////////////////////////////////////////////////////
+s32 EMU_PANEL_TestEventPush(const char *label, int is_encoder, int value, int phase)
+{
+  SDL_Event ev;
+  int x = -1, y = -1;
+
+  if( !panel_ready )
+    return -1;
+
+  if( is_encoder ) {
+    if( value < 0 || value >= 18 )
+      return -1;
+    // the wheel acts on the encoder below the mouse: move the mouse first
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_MOUSEMOTION;
+    ev.motion.x = encoders[value].x;
+    ev.motion.y = encoders[value].y;
+    SDL_PushEvent(&ev);
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_MOUSEWHEEL;
+    ev.wheel.y = phase;
+    ev.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+    return SDL_PushEvent(&ev) == 1 ? 0 : -1;
+  }
+
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    if( strcmp(buttons[i].label, label) == 0 ) {
+      x = buttons[i].rect.x + BTN_W/2;
+      y = buttons[i].rect.y + BTN_H/2;
+    }
+  if( x < 0 )
+    return -1;
+
+  memset(&ev, 0, sizeof(ev));
+  ev.type = phase ? SDL_MOUSEBUTTONDOWN : SDL_MOUSEBUTTONUP;
+  ev.button.button = SDL_BUTTON_LEFT;
+  ev.button.state = phase ? SDL_PRESSED : SDL_RELEASED;
+  ev.button.x = x;
+  ev.button.y = y;
+  return SDL_PushEvent(&ev) == 1 ? 0 : -1;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Init / Exit
+/////////////////////////////////////////////////////////////////////////////
+
+s32 EMU_PANEL_Init(int scale)
+{
+  if( scale < 1 )
+    scale = 1;
+
+  layout();
+
+  if( SDL_Init(SDL_INIT_VIDEO) != 0 ) {
+    fprintf(stderr, "ERROR: SDL_Init failed: %s\n", SDL_GetError());
+    return -1;
+  }
+
+  window = SDL_CreateWindow("MIDIbox SEQ V4 Emu", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
+                            PANEL_W*scale, PANEL_H*scale, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+  if( !window ) {
+    fprintf(stderr, "ERROR: SDL_CreateWindow failed: %s\n", SDL_GetError());
+    SDL_Quit();
+    return -1;
+  }
+
+  renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+  if( !renderer )
+    renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+  if( !renderer ) {
+    fprintf(stderr, "ERROR: SDL_CreateRenderer failed: %s\n", SDL_GetError());
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return -1;
+  }
+  SDL_RenderSetLogicalSize(renderer, PANEL_W, PANEL_H);
+
+  font_tex = font_texture_create();
+  for(int d=0; d<EMU_LCD_NUM; ++d)
+    lcd_tex[d] = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, LCD_W, LCD_H);
+  if( !font_tex || !lcd_tex[0] || !lcd_tex[1] )
+    fprintf(stderr, "WARNING: SDL texture creation failed: %s\n", SDL_GetError());
+
+  panel_ready = 1;
+  return 0;
+}
+
+s32 EMU_PANEL_Screenshot(const char *bmp_path)
+{
+  int w, h;
+  SDL_Surface *surf;
+  s32 status = -1;
+
+  if( !panel_ready )
+    return -1;
+
+  // draw a frame and read it back before it is presented
+  // (the back buffer content is undefined after SDL_RenderPresent())
+  SDL_GetRendererOutputSize(renderer, &w, &h);
+  surf = SDL_CreateRGBSurfaceWithFormat(0, w, h, 32, SDL_PIXELFORMAT_ARGB8888);
+  if( !surf )
+    return -1;
+
+  render_frame();
+  if( SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_ARGB8888, surf->pixels, surf->pitch) == 0 &&
+      SDL_SaveBMP(surf, bmp_path) == 0 )
+    status = 0;
+  else
+    fprintf(stderr, "ERROR: screenshot failed: %s\n", SDL_GetError());
+  SDL_RenderPresent(renderer);
+
+  SDL_FreeSurface(surf);
+  return status;
+}
+
+void EMU_PANEL_Exit(void)
+{
+  if( !panel_ready )
+    return;
+
+  // release everything the panel holds
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    if( buttons[i].pressed || buttons[i].latched )
+      EMU_INPUT_ButtonSet(*buttons[i].din, 0);
+  for(int i=0; i<16; ++i)
+    if( gp_buttons[i].pressed || gp_buttons[i].latched )
+      EMU_INPUT_ButtonSet(*gp_buttons[i].din, 0);
+
+  for(int i=0; i<NUM_CIRCLES; ++i)
+    if( circles[i].tex ) {
+      SDL_DestroyTexture(circles[i].tex);
+      circles[i].tex = NULL;
+    }
+  for(int d=0; d<EMU_LCD_NUM; ++d)
+    if( lcd_tex[d] )
+      SDL_DestroyTexture(lcd_tex[d]);
+  if( font_tex )
+    SDL_DestroyTexture(font_tex);
+  SDL_DestroyRenderer(renderer);
+  SDL_DestroyWindow(window);
+  SDL_Quit();
+  panel_ready = 0;
+}

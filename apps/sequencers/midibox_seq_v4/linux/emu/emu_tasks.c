@@ -111,6 +111,7 @@ void EMU_TickRT(void)
   // TASK_Hooks()
   MIOS32_DIN_Handler(APP_DIN_NotifyToggle);
   MIOS32_ENC_Handler(APP_ENC_NotifyChange);
+  EMU_INPUT_RTHook(); // encoders of the emulated control surface
 
   // TASK_MIDI_Hooks()
   MIOS32_MIDI_Periodic_mS();

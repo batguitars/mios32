@@ -9,6 +9,7 @@
 #   make            build ./build/mbseq_emu
 #   make check      build and run the headless smoke test
 #   make clean
+#   make check-gui                       (front panel test, no window shown)
 #   make SANITIZE=address,undefined check   (build-address-undefined/)
 #
 
@@ -106,13 +107,13 @@ C_WARNINGS := -Wpointer-to-int-cast -Wint-to-pointer-cast -Wno-cpp
 # visible but don't fail (e.g. seq_ui_edit.c passes an enum* as u8*)
 WARNINGS += -Wno-error=incompatible-pointer-types
 
-CPPFLAGS += $(INCLUDES) $(DEFINES) -include emu/emu_prelude.h -MMD -MP
+CPPFLAGS += $(INCLUDES) $(DEFINES) $(shell pkg-config --cflags sdl2) -include emu/emu_prelude.h -MMD -MP
 CFLAGS   ?= -g -O1
 CFLAGS   += -std=gnu99 -fno-strict-aliasing -fcommon $(WARNINGS) $(C_WARNINGS)
 CXXFLAGS ?= -g -O1
 # -Wno-cpp: mios32_iic*.h warn that they aren't prepared for the emulation family
 CXXFLAGS += -fno-strict-aliasing $(WARNINGS) -Wno-cpp -Wno-register
-LDLIBS   += -lpthread -lm $(shell pkg-config --libs alsa)
+LDLIBS   += -lpthread -lm $(shell pkg-config --libs alsa sdl2)
 
 # make SANITIZE=address,undefined   (or SANITIZE=thread) -> separate build directory
 ifdef SANITIZE
@@ -134,7 +135,7 @@ C_OBJS   := $(foreach f,$(C_SOURCE),$(call obj,$(f:.c=.o)))
 CXX_OBJS := $(foreach f,$(CXX_SOURCE),$(call obj,$(f:.cpp=.o)))
 OBJS     := $(C_OBJS) $(CXX_OBJS)
 
-.PHONY: all check clean
+.PHONY: all check check-gui clean
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
@@ -156,6 +157,13 @@ check: $(TARGET)
 	rm -rf $(BUILD)/selftest-sd && mkdir -p $(BUILD)/selftest-sd
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
+
+# front panel: synthetic mouse events in an invisible window, on a copy of
+# the session created by "make check"
+check-gui: check
+	rm -rf $(BUILD)/panel-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/panel-sd
+	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 \
+	  --screenshot $(BUILD)/panel.bmp < /dev/null
 
 clean:
 	rm -rf $(BUILD)

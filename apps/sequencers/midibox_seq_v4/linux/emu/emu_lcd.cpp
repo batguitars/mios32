@@ -12,9 +12,8 @@
 
 #include "emu.h"
 
-#define EMU_LCD_NUM     2
-#define EMU_LCD_COLUMNS 40
-#define EMU_LCD_LINES   2
+// default 5x8 character set of the MacOS LCD view (defines charset[256][8])
+#include <CLcdView_charset.inc>
 
 extern "C" void EMU_LCD_Setup(void)
 {
@@ -55,4 +54,30 @@ extern "C" void EMU_LCD_Dump(FILE *f)
     fputc('\n', f);
   }
   fprintf(f, "+%.*s+%.*s+\n", EMU_LCD_COLUMNS, "----------------------------------------", EMU_LCD_COLUMNS, "----------------------------------------");
+}
+
+// 5x8 bitmap of a character on the LCD (bit 4 = left column),
+// characters 0..7 are the custom characters of the given LCD
+extern "C" s32 EMU_LCD_GlyphGet(u8 device, u8 line, u8 column, u8 rows[8])
+{
+  if( device >= EMU_LCD_NUM || line >= EMU_LCD_LINES || column >= EMU_LCD_COLUMNS )
+    return -1;
+
+  CLcd *lcd = APP_LCD_GetComponentPtr(device);
+  unsigned char c = lcd->lcdScreen[line][column];
+  memcpy(rows, (c < 8) ? lcd->customCharset[c] : charset[c], 8);
+  return 0;
+}
+
+// 5x8 bitmap of the default character set (used for panel labels)
+extern "C" void EMU_LCD_FontGlyphGet(u8 c, u8 rows[8])
+{
+  memcpy(rows, charset[c], 8);
+}
+
+extern "C" void EMU_LCD_ColorsGet(u8 device, u8 bg[3], u8 fg[3])
+{
+  CLcd *lcd = APP_LCD_GetComponentPtr(device < EMU_LCD_NUM ? device : 0);
+  bg[0] = lcd->bColorR; bg[1] = lcd->bColorG; bg[2] = lcd->bColorB;
+  fg[0] = lcd->fColorR; fg[1] = lcd->fColorG; fg[2] = lcd->fColorB;
 }
