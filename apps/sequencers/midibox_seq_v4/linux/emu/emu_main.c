@@ -19,6 +19,9 @@
 #include <signal.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/file.h>
+#include <fcntl.h>
+#include <SDL.h>
 
 #include <mios32.h>
 #include <app.h>
@@ -153,25 +156,33 @@ static int selftest_matrix(int blm, int tpd)
     printf("%s: BLM row 1 LEDs %04x, GP LEDs %04x\n", ok ? "ok  " : "FAIL", row0, gp_leds);
     failed |= !ok;
 
-    // press the BLM button of a step without gate: the gate must be set
-    int col = 0;
-    while( col < 15 && (row0 & (1 << col)) ) ++col;
-    EMU_MATRIX_BLMButtonSet(0, col, 1);
-    run_ms(50);
-    EMU_MATRIX_BLMButtonSet(0, col, 0);
-    run_ms(50);
-    u16 row0_new = blm_green_row(0);
-    ok = row0_new == (row0 | (1 << col));
-    printf("%s: BLM button row 1 column %d -> LEDs %04x\n", ok ? "ok  " : "FAIL", col+1, row0_new);
-    failed |= !ok;
-
-    // and toggle it back
-    EMU_MATRIX_BLMButtonSet(0, col, 1);
-    run_ms(50);
-    EMU_MATRIX_BLMButtonSet(0, col, 0);
-    run_ms(50);
-    ok = blm_green_row(0) == row0;
-    printf("%s: BLM button again -> LEDs %04x\n", ok ? "ok  " : "FAIL", blm_green_row(0));
+    // all 64 pads (risk: the DIN values of a scan belong to the row of the
+    // previous scan, a wrong emulation would shift presses by one row):
+    // pad (row, column) toggles step 'column' of track 'row' of the group,
+    // and the LEDs of that BLM row must change exactly there
+    u16 before[4], wrong = 0;
+    for(int row=0; row<4; ++row)
+      before[row] = blm_green_row(row);
+    for(int row=0; row<4 && wrong < 3; ++row)
+      for(int col=0; col<16 && wrong < 3; ++col) {
+        for(int pass=0; pass<2; ++pass) { // toggle and toggle back
+          EMU_MATRIX_BLMButtonSet(row, col, 1);
+          run_ms(30);
+          EMU_MATRIX_BLMButtonSet(row, col, 0);
+          run_ms(30);
+          for(int r=0; r<4; ++r) {
+            u16 expected = before[r] ^ ((pass == 0 && r == row) ? (1 << col) : 0);
+            if( blm_green_row(r) != expected ) {
+              printf("FAIL: BLM pad row %d column %d: LEDs of row %d %04x, expected %04x\n",
+                     row+1, col+1, r+1, blm_green_row(r), expected);
+              ++wrong;
+            }
+          }
+        }
+      }
+    ok = !wrong;
+    if( ok )
+      printf("ok  : all 64 BLM pads toggle their own step (and back)\n");
     failed |= !ok;
   }
 
@@ -376,8 +387,12 @@ static void usage(const char *prog)
           "  --screenshot FILE save the front panel as BMP when quitting\n"
           "  --panel-test      click/turn panel elements via SDL events and check the result\n"
           "                    (needs a loaded session; see \"make check-gui\")\n"
+          "  --no-config       ignore the options file (see below)\n"
           "  --selftest        boot headless, run some seconds of firmware time and check\n"
           "                    the LCD output (and the session files if --sd is given)\n"
+          "\n"
+          "Options file: $XDG_CONFIG_HOME/mbseq-emu/options (~/.config/mbseq-emu/options),\n"
+          "e.g. \"--blm --tpd --bpm\"; inserted before the command line options.\n"
           "\n"
           "While running, lines typed on stdin are sent to the MBSEQ terminal (try \"help\").\n",
           prog);
@@ -624,6 +639,108 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
 }
 
 
+/////////////////////////////////////////////////////////////////////////////
+// Options file: $XDG_CONFIG_HOME/mbseq-emu/options (~/.config/...)
+// Options separated by spaces/newlines, "..." for values with spaces,
+// # starts a comment, ~/ is expanded. They are inserted before the command
+// line options. Skipped with --no-config and for --selftest/--panel-test.
+/////////////////////////////////////////////////////////////////////////////
+static const char *config_path(void)
+{
+  static char path[PATH_MAX];
+  const char *xdg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  if( xdg && xdg[0] )
+    snprintf(path, sizeof(path), "%s/mbseq-emu/options", xdg);
+  else if( home && home[0] )
+    snprintf(path, sizeof(path), "%s/.config/mbseq-emu/options", home);
+  else
+    return NULL;
+  return path;
+}
+
+// only one emulator per SD Card directory (both would write the session
+// files); the lock is released by the OS when the process ends
+static int sd_lock(const char *dir, int gui)
+{
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/.mbseq-emu.lock", dir); // hidden: not visible for the firmware
+  int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  if( fd < 0 )
+    return 0; // read-only directory etc.: don't prevent the start
+  if( flock(fd, LOCK_EX | LOCK_NB) == 0 )
+    return 0; // keep fd open
+
+  char msg[PATH_MAX + 128];
+  snprintf(msg, sizeof(msg), "The SD Card directory\n%s\nis already used by another MIDIbox SEQ emulator.", dir);
+  fprintf(stderr, "ERROR: %s\n", msg);
+  if( gui )
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MIDIbox SEQ V4 Emulator", msg, NULL);
+  close(fd);
+  return -1;
+}
+
+static int config_args(int argc, char *argv[], int *new_argc, char ***new_argv)
+{
+  static char *args[256];
+  int n = 0;
+  const char *path;
+  FILE *f;
+
+  *new_argc = argc;
+  *new_argv = argv;
+
+  for(int i=1; i<argc; ++i)
+    if( strcmp(argv[i], "--no-config") == 0 || strcmp(argv[i], "--selftest") == 0 ||
+        strcmp(argv[i], "--panel-test") == 0 )
+      return 0;
+
+  if( !(path = config_path()) || !(f = fopen(path, "r")) )
+    return 0;
+
+  args[n++] = argv[0];
+  char line[1024];
+  while( fgets(line, sizeof(line), f) && n < 200 ) {
+    char *p = line;
+    while( *p && n < 200 ) {
+      while( *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ) ++p;
+      if( !*p || *p == '#' )
+        break;
+      char tok[PATH_MAX], *t = tok;
+      if( *p == '"' ) {
+        ++p;
+        while( *p && *p != '"' && t < tok+sizeof(tok)-1 ) *t++ = *p++;
+        if( *p == '"' ) ++p;
+      } else {
+        while( *p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && t < tok+sizeof(tok)-1 ) *t++ = *p++;
+      }
+      *t = 0;
+      if( tok[0] == '~' && tok[1] == '/' && getenv("HOME") ) {
+        char exp[PATH_MAX];
+        snprintf(exp, sizeof(exp), "%s%s", getenv("HOME"), tok+1);
+        args[n++] = strdup(exp);
+      } else {
+        args[n++] = strdup(tok);
+      }
+    }
+  }
+  fclose(f);
+
+  if( n == 1 )
+    return 0;
+  printf("Options from %s:", path);
+  for(int i=1; i<n; ++i)
+    printf(" %s", args[i]);
+  printf("\n");
+
+  for(int i=1; i<argc && n < 255; ++i)
+    args[n++] = argv[i];
+  args[n] = NULL;
+  *new_argc = n;
+  *new_argv = args;
+  return 0;
+}
+
 int main(int argc, char *argv[])
 {
   const char *sd_dir = NULL;
@@ -635,6 +752,8 @@ int main(int argc, char *argv[])
   int status;
 
   setvbuf(stdout, NULL, _IOLBF, 0);
+
+  config_args(argc, argv, &argc, &argv);
 
   for(int i=1; i<argc; ++i) {
     if( strcmp(argv[i], "--sd") == 0 && i+1 < argc ) {
@@ -653,6 +772,8 @@ int main(int argc, char *argv[])
       quiet = 1;
     } else if( strcmp(argv[i], "--run-for") == 0 && i+1 < argc ) {
       run_for_s = atof(argv[++i]);
+    } else if( strcmp(argv[i], "--no-config") == 0 ) {
+      // handled by config_args()
     } else if( strcmp(argv[i], "--headless") == 0 ) {
       gui = 0;
     } else if( strcmp(argv[i], "--scale") == 0 && i+1 < argc ) {
@@ -688,6 +809,8 @@ int main(int argc, char *argv[])
         return 1;
       }
       printf("SD Card: %s\n", EMU_SD_RootGet());
+      if( !do_selftest && sd_lock(EMU_SD_RootGet(), gui && !panel_test) < 0 )
+        return 1;
     }
   }
 

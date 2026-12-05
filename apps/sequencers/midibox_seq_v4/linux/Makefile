@@ -9,6 +9,7 @@
 #   make            build ./build/mbseq_emu
 #   make check      build and run the headless smoke test
 #   make clean
+#   make install / uninstall              (~/.local, menu entry; PREFIX=... to change)
 #   make check-gui                       (front panel test, no window shown)
 #   make SANITIZE=address,undefined check   (build-address-undefined/)
 #
@@ -135,7 +136,7 @@ C_OBJS   := $(foreach f,$(C_SOURCE),$(call obj,$(f:.c=.o)))
 CXX_OBJS := $(foreach f,$(CXX_SOURCE),$(call obj,$(f:.cpp=.o)))
 OBJS     := $(C_OBJS) $(CXX_OBJS)
 
-.PHONY: all check check-gui clean
+.PHONY: all check check-gui clean install uninstall
 all: $(TARGET)
 
 $(TARGET): $(OBJS)
@@ -165,6 +166,26 @@ check-gui: check
 	rm -rf $(BUILD)/panel-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/panel-sd
 	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel.bmp < /dev/null
+
+# installs into ~/.local by default (no root required):
+#   bin/mbseq-emu, share/applications/mbseq-emu.desktop,
+#   share/icons/hicolor/scalable/apps/mbseq-emu.svg
+PREFIX ?= $(HOME)/.local
+BINDIR := $(PREFIX)/bin
+APPDIR := $(PREFIX)/share/applications
+ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
+
+install: $(TARGET)
+	install -D -m 755 $(TARGET) $(DESTDIR)$(BINDIR)/mbseq-emu
+	install -d $(DESTDIR)$(APPDIR)
+	sed 's#@BINDIR@#$(BINDIR)#' desktop/mbseq-emu.desktop.in > $(DESTDIR)$(APPDIR)/mbseq-emu.desktop
+	install -D -m 644 desktop/mbseq-emu.svg $(DESTDIR)$(ICONDIR)/mbseq-emu.svg
+	-update-desktop-database $(DESTDIR)$(APPDIR) 2>/dev/null
+	@echo "Installed. Default options for the menu entry: ~/.config/mbseq-emu/options (e.g. --blm --tpd --bpm)"
+
+uninstall:
+	rm -f $(DESTDIR)$(BINDIR)/mbseq-emu $(DESTDIR)$(APPDIR)/mbseq-emu.desktop $(DESTDIR)$(ICONDIR)/mbseq-emu.svg
+	-update-desktop-database $(DESTDIR)$(APPDIR) 2>/dev/null
 
 clean:
 	rm -rf $(BUILD)

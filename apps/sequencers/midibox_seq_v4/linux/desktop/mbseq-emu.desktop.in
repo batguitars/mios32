@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MIDIbox SEQ V4 Emulator
+GenericName=Step Sequencer
+Comment=MIDIbox SEQ V4 firmware running on Linux (ALSA MIDI)
+Exec=@BINDIR@/mbseq-emu
+Icon=mbseq-emu
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Sequencer;
+Keywords=midibox;sequencer;midi;

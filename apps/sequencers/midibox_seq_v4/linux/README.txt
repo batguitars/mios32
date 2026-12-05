@@ -4,11 +4,12 @@ MIDIbox SEQ V4 - Linux emulation
 Runs the unmodified firmware core (../core) as a Linux program. The MIOS32
 hardware layer is replaced by ./emu (based on the MacOS emulation in ../macos).
 
-Status: Phase 3 (virtual 16x4 BLM, TPD, tempo encoder + BPM display)
+Status: Phase 4 (polish)
   done:    real-time task threads, BPM timer, ALSA MIDI, SD Card directory,
            MBSEQ terminal on stdin/stdout, SDL2 front panel, 16x4 BLM, TPD,
            tempo encoder with 4 digit BPM display
-  next:    Phase 4 polish
+           options file, make install with menu entry, one emulator per SD dir
+  not:     OSC / Ethernet
 
 Requirements:
   gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
@@ -20,17 +21,25 @@ Build and test:
   make SANITIZE=address,undefined check
   make SANITIZE=thread                 -> build-thread/mbseq_emu
   make V=1                             -> show full compiler command lines
+  make install                         -> ~/.local/bin/mbseq-emu + menu entry
+                                          (PREFIX=/usr/local etc.; make uninstall)
 
 Run:
   ./build/mbseq_emu [--sd DIR] [--blm] [--tpd] [--bpm] [--headless] [--scale N]
                     [--lcd] [--timing] [--quiet] [--no-midi] [--screenshot FILE]
   ./build/mbseq_emu --help
 
+  Options: ~/.config/mbseq-emu/options is read first (e.g. "--blm --tpd
+           --bpm" for the menu entry); command line options are added after
+           it. --no-config ignores the file.
+
   SD Card: a directory, default ~/.local/share/mbseq-emu/sd (created).
            Names are matched case insensitively, only 8.3 names are visible
            (like FatFs without long file names). On an empty directory the
            firmware asks to create a session (UI), or type "new DEFAULT".
            Use a copy, not your real card: the emulation saves to it.
+           Only one emulator can use a directory at a time
+           (lock: .mbseq-emu.lock, invisible to the firmware).
 
   MIDI:    ALSA client "MIDIbox SEQ V4 Emu" with ports
              USB1..USB4   = MBSEQ ports USB1..4 (USB1 is also the debug port,
@@ -77,14 +86,15 @@ Self-tests ("make check"):
   2. empty SD directory: create a session like the UI would, check the files
   3. same directory again: session must load (64 patterns in bank 1), then
      play 2 seconds via the terminal: notes and MIDI clocks must be sent
-  4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, BLM button
-     toggles a gate, TPD shows one position LED per track which moves while
+  4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, each of the
+     64 BLM pads toggles its own step (checks the row timing), TPD shows one position LED per track which moves while
      playing, BPM display shows the tempo (also after turning the encoder)
   5. (check-gui) clicks MUTE/EDIT and turns the BPM encoder with synthetic
      SDL mouse events while the real threads run, and a BLM cell
   Tests 1-4 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:
+  desktop/          menu entry and icon for make install
   Makefile          host build; the core source list comes from ../core/sources.mk,
                     which the firmware Makefile uses as well
   mios32_config.h   MIOS32 configuration (32 SRs: 1..16 front panel, rest for BLM/TPD)
