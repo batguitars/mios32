@@ -4,9 +4,7 @@
  *
  * Every function in this file is a stand-in that lets the firmware link and
  * boot headless. They are replaced module by module in Phase 1:
- *   SYS/TIMER/STOPWATCH/DELAY -> emu_time.c   (clock_gettime/clock_nanosleep)
- *   UART                      -> emu_midi.c   (ALSA sequencer)
- *   SDCARD + FatFs API        -> emu_file.c   (POSIX, port of FATFS_Wrapper.m)
+ *   SYS/STOPWATCH/DELAY are complete (clock_gettime/nanosleep)
  *   OSC                       -> emu_osc.c    (Phase 3)
  * SPI, BOARD (J5, DAC, LEDs) stay stubs: there is no such hardware to emulate.
  */
@@ -15,8 +13,6 @@
 #include <time.h>
 
 #include <mios32.h>
-#include <ff.h>
-#include <diskio.h>
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -57,10 +53,8 @@ s32 MIOS32_SYS_TimeSet(mios32_sys_time_t t)
 
 
 /////////////////////////////////////////////////////////////////////////////
-// TIMER / STOPWATCH / DELAY
+// STOPWATCH / DELAY (timers: emu_timer.c)
 /////////////////////////////////////////////////////////////////////////////
-s32 MIOS32_TIMER_Init(u8 timer, u32 period, void (*_irq_handler)(void), u8 irq_priority) { return -1; }
-s32 MIOS32_TIMER_ReInit(u8 timer, u32 period) { return -1; }
 
 static struct timespec stopwatch_start;
 static u32 stopwatch_resolution = 1;
@@ -116,38 +110,6 @@ s32 MIOS32_BOARD_J5_PinInit(u8 pin, mios32_board_pin_mode_t mode) { return -1; }
 s32 MIOS32_BOARD_J5_PinSet(u8 pin, u8 value)     { return -1; }
 s32 MIOS32_BOARD_DAC_PinInit(u8 chn, u8 enable)  { return -1; }
 s32 MIOS32_BOARD_DAC_PinSet(u8 chn, u16 value)   { return -1; }
-
-
-/////////////////////////////////////////////////////////////////////////////
-// UART (Phase 1: ALSA sequencer ports)
-/////////////////////////////////////////////////////////////////////////////
-s32 MIOS32_UART_Init(u32 mode)                    { return 0; }
-s32 MIOS32_UART_IsAssignedToMIDI(u8 uart)         { return uart < MIOS32_UART_NUM; }
-s32 MIOS32_UART_RxBufferGet(u8 uart)              { return -2; } // no new byte
-s32 MIOS32_UART_TxBufferPutMore(u8 uart, u8 *buffer, u16 len) { return 0; } // discard
-
-
-/////////////////////////////////////////////////////////////////////////////
-// SD Card + FatFs API (Phase 1: POSIX directory as SD card)
-// Until then the card is reported as not available.
-/////////////////////////////////////////////////////////////////////////////
-s32 MIOS32_SDCARD_Init(u32 mode)                     { return 0; }
-s32 MIOS32_SDCARD_CheckAvailable(u8 was_available)   { return 0; }
-s32 MIOS32_SDCARD_CIDRead(mios32_sdcard_cid_t *cid)  { return -1; }
-s32 MIOS32_SDCARD_CSDRead(mios32_sdcard_csd_t *csd)  { return -1; }
-
-DRESULT disk_read(BYTE drv, BYTE *buff, DWORD sector, BYTE count) { return RES_NOTRDY; }
-
-FRESULT f_mount(BYTE vol, FATFS *fs)                          { return FR_NOT_READY; }
-FRESULT f_open(FIL *fp, const XCHAR *path, BYTE mode)         { return FR_NOT_READY; }
-FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br)       { *br = 0; return FR_NOT_READY; }
-FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw){ *bw = 0; return FR_NOT_READY; }
-FRESULT f_lseek(FIL *fp, DWORD ofs)                           { return FR_NOT_READY; }
-FRESULT f_close(FIL *fp)                                      { return FR_NOT_READY; }
-FRESULT f_opendir(DIR *dj, const XCHAR *path)                 { return FR_NOT_READY; }
-FRESULT f_readdir(DIR *dj, FILINFO *fno)                      { return FR_NOT_READY; }
-FRESULT f_mkdir(const XCHAR *path)                            { return FR_NOT_READY; }
-FRESULT f_getfree(const XCHAR *drv, DWORD *nclst, FATFS **fatfs) { return FR_NOT_READY; }
 
 
 /////////////////////////////////////////////////////////////////////////////

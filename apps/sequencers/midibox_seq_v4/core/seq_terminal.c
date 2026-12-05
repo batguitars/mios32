@@ -347,8 +347,13 @@ s32 SEQ_TERMINAL_ParseLine(char *input, void *_output_function)
 	  if( size > 0x10000 ) {
 	    out("ERROR: it isn't recommended to dump more than 64k at once!");
 	  } else {
+#if defined(MIOS32_FAMILY_EMULATION)
+	    // addresses of the target don't exist in the emulation (64bit host: crash)
+	    out("ERROR: memory dumps are not supported by the emulation");
+#else
 	    u8 *ptr = (u8 *)begin_addr;
 	    MIOS32_MIDI_SendDebugHexDump(ptr, size);
+#endif
 	  }
 	}
       }	else {

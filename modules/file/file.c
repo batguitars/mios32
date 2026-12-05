@@ -910,7 +910,8 @@ s32 FILE_Remove(char *path)
     return FILE_ERR_NO_VOLUME;
   }
 
-#ifdef MIOS32_FAMILY_EMULATION
+#if defined(MIOS32_FAMILY_EMULATION) && !defined(MIOS32_BOARD_LINUX)
+  // MacOS emulation: FATFS_Wrapper.m provides no f_unlink()
   if( (file_dfs_errno=unlink(path)) != FR_OK )
     return FILE_ERR_REMOVE;
 #else

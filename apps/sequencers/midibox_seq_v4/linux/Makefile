@@ -9,16 +9,18 @@
 #   make            build ./build/mbseq_emu
 #   make check      build and run the headless smoke test
 #   make clean
+#   make SANITIZE=address,undefined check   (build-address-undefined/)
 #
 
 MIOS32_PATH ?= $(abspath ../../../..)
 APP_PATH    := $(abspath ..)
 
+comma   := ,
 BUILD   := build
 
 # make V=1 shows the full compiler command lines
 Q := $(if $(V),,@)
-TARGET  := $(BUILD)/mbseq_emu
+TARGET   = $(BUILD)/mbseq_emu
 
 CC      ?= gcc
 CXX     ?= g++
@@ -110,7 +112,15 @@ CFLAGS   += -std=gnu99 -fno-strict-aliasing -fcommon $(WARNINGS) $(C_WARNINGS)
 CXXFLAGS ?= -g -O1
 # -Wno-cpp: mios32_iic*.h warn that they aren't prepared for the emulation family
 CXXFLAGS += -fno-strict-aliasing $(WARNINGS) -Wno-cpp -Wno-register
-LDLIBS   += -lpthread -lm
+LDLIBS   += -lpthread -lm $(shell pkg-config --libs alsa)
+
+# make SANITIZE=address,undefined   (or SANITIZE=thread) -> separate build directory
+ifdef SANITIZE
+BUILD    := build-$(subst $(comma),-,$(SANITIZE))
+CFLAGS   += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
+CXXFLAGS += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
+LDFLAGS  += -fsanitize=$(SANITIZE)
+endif
 
 ################################################################################
 # Rules
@@ -142,7 +152,10 @@ $(BUILD)/obj/%.o: $(MIOS32_PATH)/%.cpp
 	$(Q)$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 check: $(TARGET)
-	./$(TARGET) --selftest
+	./$(TARGET) --selftest --no-sd
+	rm -rf $(BUILD)/selftest-sd && mkdir -p $(BUILD)/selftest-sd
+	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
+	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
 
 clean:
 	rm -rf $(BUILD)

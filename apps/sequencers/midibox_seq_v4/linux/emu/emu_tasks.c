@@ -1,0 +1,281 @@
+// $Id$
+/*
+ * Linux emulation: firmware boot and task scheduling
+ *
+ * EMU_Boot() follows the init sequence of programming_models/traditional/main.c
+ *
+ * The FreeRTOS tasks are mapped to two threads, by priority class:
+ *
+ *  RT thread  (SCHED_FIFO if permitted, every 1 mS, absolute deadlines):
+ *     tick hook (timestamp, SRIO scan), TASK_Hooks (DIN/ENC),
+ *     TASK_MIDI_Hooks, TASK_MIDI, TASK_Period1mS
+ *     -> everything which runs with higher priority on the target and
+ *        determines the sequencer timing
+ *
+ *  LowPrio thread (normal priority, 1 mS delay between runs):
+ *     TASK_Period1mS_LowPrio (incl. SD Card access, LCD), Period1S, idle hook
+ *
+ * Like vTaskDelayUntil() in main.c, the RT thread catches up after short
+ * delays and resynchronises if it is more than 5 mS behind.
+ *
+ * On the target the RT tasks are never interrupted by the low priority
+ * task; here both threads can run in parallel. Shared data is protected by
+ * the firmware's own critical sections and mutexes (emu_rtos.c), which are
+ * real locks in this emulation.
+ *
+ * EMU_Tick1mS() runs both parts sequentially (deterministic --selftest).
+ */
+
+#include <errno.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include <mios32.h>
+#include <app.h>
+#include "tasks.h"
+
+#include "emu.h"
+
+#define NSEC_PER_MS 1000000L
+
+static atomic_int tasks_running;
+static pthread_t rt_thread, lowprio_thread;
+static int rt_thread_is_fifo;
+
+// timing statistics of the RT thread
+static atomic_uint stat_ticks;
+static atomic_uint stat_late_ticks;    // started more than 1 mS late
+static atomic_uint stat_resyncs;       // more than 5 mS late -> resynchronised
+static long stat_max_late_us;
+static atomic_long stat_interval_max_late_us; // reset by EMU_TasksStatsPrintInterval()
+
+static u16 lowprio_ms_ctr;
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Called by APP_Init() to start the application tasks (see ../mios32/tasks.c)
+// The threads are started by EMU_TasksStart() after the boot has finished.
+/////////////////////////////////////////////////////////////////////////////
+s32 TASKS_Init(u32 mode)
+{
+  return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// SRIO scan notification (programming_models/traditional/main.c)
+/////////////////////////////////////////////////////////////////////////////
+static void SRIO_ServiceFinish(void)
+{
+  MIOS32_ENC_UpdateStates();
+  APP_SRIO_ServiceFinish();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Initialisation sequence of programming_models/traditional/main.c
+/////////////////////////////////////////////////////////////////////////////
+void EMU_Boot(void)
+{
+  MIOS32_TIMESTAMP_Init(0);
+  MIOS32_SRIO_Init(0);
+  MIOS32_DIN_Init(0);
+  MIOS32_DOUT_Init(0);
+  MIOS32_ENC_Init(0);
+  MIOS32_MIDI_Init(0);
+  MIOS32_OSC_Init(0);
+
+  EMU_LCD_Setup();
+  MIOS32_LCD_Init(0);
+
+  APP_Init();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// One millisecond of the high priority tasks
+/////////////////////////////////////////////////////////////////////////////
+void EMU_TickRT(void)
+{
+  // vApplicationTickHook()
+  MIOS32_TIMESTAMP_Inc();
+  APP_SRIO_ServicePrepare();
+  MIOS32_IRQ_Disable(); // the scan runs in IRQ context on the target
+  MIOS32_SRIO_ScanStart(SRIO_ServiceFinish);
+  MIOS32_IRQ_Enable();
+
+  // TASK_Hooks()
+  MIOS32_DIN_Handler(APP_DIN_NotifyToggle);
+  MIOS32_ENC_Handler(APP_ENC_NotifyChange);
+
+  // TASK_MIDI_Hooks()
+  MIOS32_MIDI_Periodic_mS();
+  MIOS32_MIDI_Receive_Handler(APP_MIDI_NotifyPackage);
+
+  // ../mios32/tasks.c
+  SEQ_TASK_MIDI();
+  SEQ_TASK_Period1mS();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// One run of the low priority task + idle hook
+/////////////////////////////////////////////////////////////////////////////
+void EMU_TickLowPrio(void)
+{
+  // ../mios32/tasks.c: TASK_Period1mS_LowPrio()
+  SEQ_TASK_Period1mS_LowPrio();
+  if( ++lowprio_ms_ctr >= 1000 ) {
+    lowprio_ms_ctr = 0;
+    SEQ_TASK_Period1S();
+  }
+
+  // vApplicationIdleHook()
+  APP_Background();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Deterministic single-threaded variant (--selftest)
+/////////////////////////////////////////////////////////////////////////////
+void EMU_Tick1mS(void)
+{
+  EMU_TIMER_Advance(1000); // timers in manual mode
+  EMU_TickRT();
+  EMU_TickLowPrio();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Threads
+/////////////////////////////////////////////////////////////////////////////
+static void timespec_add_ns(struct timespec *t, long ns)
+{
+  t->tv_nsec += ns;
+  while( t->tv_nsec >= 1000000000L ) {
+    t->tv_nsec -= 1000000000L;
+    ++t->tv_sec;
+  }
+}
+
+static long timespec_diff_us(const struct timespec *a, const struct timespec *b)
+{
+  return (long)((a->tv_sec - b->tv_sec) * 1000000L + (a->tv_nsec - b->tv_nsec) / 1000);
+}
+
+static void *rt_thread_func(void *arg)
+{
+  struct timespec next, now;
+
+  clock_gettime(CLOCK_MONOTONIC, &next);
+
+  while( tasks_running ) {
+    long late_us;
+
+    timespec_add_ns(&next, NSEC_PER_MS);
+    while( clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR );
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    late_us = timespec_diff_us(&now, &next);
+    ++stat_ticks;
+    if( late_us > stat_max_late_us )
+      stat_max_late_us = late_us;
+    if( late_us > stat_interval_max_late_us )
+      stat_interval_max_late_us = late_us;
+    if( late_us > 1000 )
+      ++stat_late_ticks;
+    if( late_us > 5000 ) { // like main.c: don't try to catch up after long stalls
+      next = now;
+      ++stat_resyncs;
+    }
+
+    EMU_TickRT();
+  }
+
+  return NULL;
+}
+
+static void *lowprio_thread_func(void *arg)
+{
+  const struct timespec delay = { 0, NSEC_PER_MS };
+
+  while( tasks_running ) {
+    nanosleep(&delay, NULL); // vTaskDelay(): no catch up
+    EMU_TickLowPrio();
+  }
+
+  return NULL;
+}
+
+s32 EMU_TasksStart(void)
+{
+  pthread_attr_t attr;
+  struct sched_param param;
+
+  tasks_running = 1;
+
+  // try real-time scheduling for the sequencer timing
+  pthread_attr_init(&attr);
+  pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+  pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+  memset(&param, 0, sizeof(param));
+  param.sched_priority = 40;
+  pthread_attr_setschedparam(&attr, &param);
+  rt_thread_is_fifo = (pthread_create(&rt_thread, &attr, rt_thread_func, NULL) == 0);
+  pthread_attr_destroy(&attr);
+
+  if( !rt_thread_is_fifo ) {
+    printf("Timing: no permission for real-time scheduling, using normal priority\n"
+           "        (allow it with e.g. \"@audio - rtprio 95\" in /etc/security/limits.d/)\n");
+    if( pthread_create(&rt_thread, NULL, rt_thread_func, NULL) != 0 ) {
+      tasks_running = 0;
+      return -1;
+    }
+  } else {
+    printf("Timing: real-time scheduling (SCHED_FIFO)\n");
+  }
+
+  if( pthread_create(&lowprio_thread, NULL, lowprio_thread_func, NULL) != 0 ) {
+    tasks_running = 0;
+    pthread_join(rt_thread, NULL);
+    return -1;
+  }
+
+  return 0;
+}
+
+void EMU_TasksStop(void)
+{
+  if( !tasks_running )
+    return;
+
+  tasks_running = 0;
+  pthread_join(rt_thread, NULL);
+  pthread_join(lowprio_thread, NULL);
+}
+
+// prints the statistics of the interval since the last call
+void EMU_TasksStatsPrintInterval(FILE *f)
+{
+  static u32 prev_ticks, prev_late, prev_resyncs;
+  u32 ticks = stat_ticks, late = stat_late_ticks, resyncs = stat_resyncs;
+  long max_late = stat_interval_max_late_us;
+
+  stat_interval_max_late_us = 0; // racy reset is fine for statistics
+  fprintf(f, "Timing: %u ticks, %u started >1 mS late, %u resyncs, max. delay %ld uS\n",
+          (unsigned)(ticks - prev_ticks), (unsigned)(late - prev_late), (unsigned)(resyncs - prev_resyncs), max_late);
+  prev_ticks = ticks;
+  prev_late = late;
+  prev_resyncs = resyncs;
+}
+
+void EMU_TasksStatsPrint(FILE *f)
+{
+  fprintf(f, "Timing: %u ticks, %u started >1 mS late, %u resyncs (>5 mS), max. delay %ld uS%s; BPM timer resyncs: %u\n",
+          (unsigned)stat_ticks, (unsigned)stat_late_ticks, (unsigned)stat_resyncs, stat_max_late_us,
+          rt_thread_is_fifo ? " (SCHED_FIFO)" : "", (unsigned)EMU_TIMER_ResyncsGet());
+}

@@ -26,8 +26,6 @@ extern void APP_SendDebugMessage(char *format, ...);
 #define MIOS32_DONT_USE_IRQ
 #define MIOS32_DONT_USE_AIN
 #define MIOS32_DONT_USE_MF
-#define MIOS32_DONT_USE_USB
-#define MIOS32_DONT_USE_USB_MIDI
 #define MIOS32_DONT_USE_IIC
 #define MIOS32_DONT_USE_IIC_MIDI
 #define MIOS32_DONT_USE_SPI_MIDI
@@ -35,7 +33,12 @@ extern void APP_SendDebugMessage(char *format, ...);
 #define MIOS32_DONT_USE_ENC28J60
 
 
-#define MIOS32_MIDI_DEFAULT_PORT UART0
+#define MIOS32_MIDI_DEFAULT_PORT USB0
+
+// USB0..3 and UART0..3 are ALSA sequencer ports (emu/emu_midi.c)
+// USB0 is the debug/terminal port, like on the hardware
+#define MIOS32_USB_MIDI_NUM_PORTS 4
+#define MIOS32_MIDI_DEBUG_PORT USB0
 
 #define MIOS32_UART_NUM 4
 #define MIOS32_UART_RX_BUFFER_SIZE 4096
