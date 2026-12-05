@@ -4,10 +4,11 @@ MIDIbox SEQ V4 - Linux emulation
 Runs the unmodified firmware core (../core) as a Linux program. The MIOS32
 hardware layer is replaced by ./emu (based on the MacOS emulation in ../macos).
 
-Status: Phase 2 (SDL2 front panel)
+Status: Phase 3 (virtual 16x4 BLM, TPD, tempo encoder + BPM display)
   done:    real-time task threads, BPM timer, ALSA MIDI, SD Card directory,
-           MBSEQ terminal on stdin/stdout, SDL2 front panel
-  next:    Phase 3 virtual 16x4 BLM and TPD
+           MBSEQ terminal on stdin/stdout, SDL2 front panel, 16x4 BLM, TPD,
+           tempo encoder with 4 digit BPM display
+  next:    Phase 4 polish
 
 Requirements:
   gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
@@ -21,8 +22,8 @@ Build and test:
   make V=1                             -> show full compiler command lines
 
 Run:
-  ./build/mbseq_emu [--sd DIR] [--headless] [--scale N] [--lcd] [--timing]
-                    [--quiet] [--no-midi] [--screenshot FILE]
+  ./build/mbseq_emu [--sd DIR] [--blm] [--tpd] [--bpm] [--headless] [--scale N]
+                    [--lcd] [--timing] [--quiet] [--no-midi] [--screenshot FILE]
   ./build/mbseq_emu --help
 
   SD Card: a directory, default ~/.local/share/mbseq-emu/sd (created).
@@ -44,34 +45,58 @@ Run:
            scanned SR chain are greyed out. Without a display the
            emulator continues headless.
 
+  BLM/TPD: the virtual 16x4 BLM and TPD are emulated at the shift
+           register level (multiplexing, latch timing of the DIN/DOUT chain,
+           polarity of TPD_ENABLED 1/2/3), shown below the front panel.
+             --blm  wires the BLM to DOUT SR 17 (cathodes), 18/19 (green),
+                    20/21 (red), DIN SR 17/18
+             --tpd  wires the TPD to SR 22/23 (row select), 24/25 (green),
+                    26/27 (red), TPD_ENABLED 1
+             --bpm  tempo encoder + 4 digit 7-segment BPM display, segments
+                    on SR 28, digit commons on SR 29 D0..D3 (common cathode)
+           They override BLM_*/TPD_*/BPM_DIGITS_* of MBSEQ_HW.V4. Without
+           these options the devices are shown (tempo encoder: if ENC_BPM
+           is defined) if MBSEQ_HW.V4 enables them (on any SRs up
+           to 32, SRIO_NUM_SR must cover them); the window then opens after
+           the firmware has read the file (a few seconds).
+           BLM: click = press, right click = latch; rows are tracks 1-4 of
+           the selected group, LEDs green = gate, red = position.
+
   Terminal: lines typed on stdin go to the MBSEQ terminal ("help", "play",
            "stop", "tracks", "sessions", ...); debug messages go to stdout.
 
-  Timing:  the sequencer threads request SCHED_FIFO. Without permission they
+  Timing:  the sequencer thread requests SCHED_FIFO. Without permission they
            run at normal priority (expect ~1-5 mS jitter); allow it with
            "@audio - rtprio 95" in /etc/security/limits.d/ and membership in
            the audio group. --timing prints statistics every 5 seconds.
+           EMU_LOCK_DEBUG=1 reports locks held or waited for > 20 mS
+           (resolve the offsets with addr2line -f -e build/mbseq_emu).
 
 Self-tests ("make check"):
   1. boot without SD Card, LCDs must show something
   2. empty SD directory: create a session like the UI would, check the files
   3. same directory again: session must load (64 patterns in bank 1), then
      play 2 seconds via the terminal: notes and MIDI clocks must be sent
-  4. (check-gui) clicks MUTE/EDIT and turns the BPM encoder with synthetic
-     SDL mouse events while the real threads run
-  Tests 1-3 run deterministically in one thread (timers advanced by the 1 mS tick).
+  4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, BLM button
+     toggles a gate, TPD shows one position LED per track which moves while
+     playing, BPM display shows the tempo (also after turning the encoder)
+  5. (check-gui) clicks MUTE/EDIT and turns the BPM encoder with synthetic
+     SDL mouse events while the real threads run, and a BLM cell
+  Tests 1-4 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:
   Makefile          host build; the core source list comes from ../core/sources.mk,
                     which the firmware Makefile uses as well
   mios32_config.h   MIOS32 configuration (32 SRs: 1..16 front panel, rest for BLM/TPD)
   emu/emu_main.c    command line, interactive mode, self-tests
-  emu/emu_tasks.c   boot sequence, RT + low priority threads (mirror main.c/tasks.c)
+  emu/emu_tasks.c   boot sequence, RT / Period1mS / low priority threads
+                    (mapped by the task priorities of main.c/tasks.c)
   emu/emu_timer.c   MIOS32_TIMER (BPM clock) as threads with absolute deadlines
   emu/emu_rtos.c    FreeRTOS/IRQ/mutex replacements (recursive pthread mutexes)
   emu/emu_srio.c    emulated SRIO chain
   emu/emu_input.c   buttons -> DIN chain, encoder increments -> RT thread
   emu/emu_panel.c   SDL2 front panel (redraws only on changes)
+  emu/emu_matrix.c  virtual 16x4 BLM, TPD and BPM display on the SRIO chain
   emu/emu_midi.c    ALSA sequencer ports, debug output, terminal input
   emu/emu_sd_fatfs.c  FatFs API on a host directory (replaces ff.c)
   emu/emu_sd_posix.c  case insensitive paths, 8.3 listings, SD root sandbox

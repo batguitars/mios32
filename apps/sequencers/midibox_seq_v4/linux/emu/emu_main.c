@@ -103,6 +103,165 @@ static int selftest_input(void)
   return failed;
 }
 
+static void matrix_dump(void)
+{
+  static const char sym[4] = { '.', 'G', 'R', 'Y' };
+  if( EMU_MATRIX_BLMActive() ) {
+    printf("BLM 16x4 LEDs (G=green, R=red, Y=both):\n");
+    for(int row=0; row<4; ++row) {
+      printf("  ");
+      for(int col=0; col<16; ++col)
+        putchar(sym[EMU_MATRIX_BLMLedGet(row, col)]);
+      putchar('\n');
+    }
+  }
+  if( EMU_MATRIX_TPDActive() ) {
+    printf("TPD 16x8 LEDs:\n");
+    for(int row=0; row<8; ++row) {
+      printf("  ");
+      for(int col=0; col<16; ++col)
+        putchar(sym[EMU_MATRIX_TPDLedGet(row, col)]);
+      putchar('\n');
+    }
+  }
+}
+
+static u16 blm_green_row(int row)
+{
+  u16 v = 0;
+  for(int col=0; col<16; ++col)
+    if( EMU_MATRIX_BLMLedGet(row, col) & 1 )
+      v |= 1 << col;
+  return v;
+}
+
+// virtual BLM + TPD at the shift register level (--blm/--tpd)
+static int selftest_matrix(int blm, int tpd)
+{
+  int failed = 0;
+
+  matrix_dump();
+
+  if( blm ) {
+    // the green LEDs of row 1 show the gates of track 1 (GP LEDs show the same)
+    u16 gp_leds = 0;
+    for(int i=0; i<16; ++i)
+      if( (MIOS32_DOUT_SRGet(seq_hwcfg_led.gp_dout_l_sr - 1 + (i >= 8)) >> (i & 7)) & 1 )
+        gp_leds |= 1 << i;
+    u16 row0 = blm_green_row(0);
+    int ok = EMU_MATRIX_BLMActive() && row0 != 0 && row0 == gp_leds;
+    printf("%s: BLM row 1 LEDs %04x, GP LEDs %04x\n", ok ? "ok  " : "FAIL", row0, gp_leds);
+    failed |= !ok;
+
+    // press the BLM button of a step without gate: the gate must be set
+    int col = 0;
+    while( col < 15 && (row0 & (1 << col)) ) ++col;
+    EMU_MATRIX_BLMButtonSet(0, col, 1);
+    run_ms(50);
+    EMU_MATRIX_BLMButtonSet(0, col, 0);
+    run_ms(50);
+    u16 row0_new = blm_green_row(0);
+    ok = row0_new == (row0 | (1 << col));
+    printf("%s: BLM button row 1 column %d -> LEDs %04x\n", ok ? "ok  " : "FAIL", col+1, row0_new);
+    failed |= !ok;
+
+    // and toggle it back
+    EMU_MATRIX_BLMButtonSet(0, col, 1);
+    run_ms(50);
+    EMU_MATRIX_BLMButtonSet(0, col, 0);
+    run_ms(50);
+    ok = blm_green_row(0) == row0;
+    printf("%s: BLM button again -> LEDs %04x\n", ok ? "ok  " : "FAIL", blm_green_row(0));
+    failed |= !ok;
+  }
+
+  if( tpd ) {
+    // one red position LED per track column; after loading, the session
+    // name scrolls through the TPD first: wait for that (max. 15 s)
+    int columns_ok = 0, lit = 0;
+    for(int i=0; i<150 && columns_ok != 16; ++i) {
+      if( i ) run_ms(100);
+      columns_ok = 0;
+      lit = 0;
+      for(int col=0; col<16; ++col) {
+        int red = 0;
+        for(int row=0; row<8; ++row) {
+          red += (EMU_MATRIX_TPDLedGet(row, col) & 2) != 0;
+          lit += EMU_MATRIX_TPDLedGet(row, col) != 0;
+        }
+        columns_ok += (red == 1);
+      }
+    }
+    matrix_dump();
+    int ok = EMU_MATRIX_TPDActive() && columns_ok == 16;
+    printf("%s: TPD shows a position LED for %d of 16 tracks (%d LEDs lit)\n", ok ? "ok  " : "FAIL", columns_ok, lit);
+    failed |= !ok;
+
+    // remember the position rows
+    u8 pos_row[16];
+    for(int col=0; col<16; ++col)
+      for(int row=0; row<8; ++row)
+        if( EMU_MATRIX_TPDLedGet(row, col) & 2 )
+          pos_row[col] = row;
+
+    // play: the position LEDs must move up
+    EMU_MATRIX_BLMButtonSet(0, 0, 0);
+    EMU_MIDI_TerminalInput("play");
+    run_ms(1000);
+    matrix_dump();
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(100);
+    int moved = 0;
+    for(int row=0; row<8; ++row)
+      if( row != pos_row[0] )
+        moved |= (EMU_MATRIX_TPDLedGet(row, 0) & 2) != 0;
+    printf("%s: TPD position LEDs moved while playing\n", moved ? "ok  " : "FAIL");
+    failed |= !moved;
+  }
+
+  return failed;
+}
+
+// decodes the emulated 7-segment BPM display, e.g. "140.5"
+static void bpm_display_read(char *str)
+{
+  static const u8 pattern[10] = { 0x7e, 0x30, 0x6d, 0x79, 0x33, 0x5b, 0x5f, 0x70, 0x7f, 0x7b };
+  char *p = str;
+  for(int d=0; d<4; ++d) {
+    u8 seg = EMU_MATRIX_BPMDigitGet(d);
+    char c = (seg & 0x7f) ? '?' : ' ';
+    for(int n=0; n<10; ++n)
+      if( (seg & 0x7f) == pattern[n] )
+        c = '0' + n;
+    *p++ = c;
+    if( seg & 0x80 )
+      *p++ = '.';
+  }
+  *p = 0;
+}
+
+// --bpm: the display must show the tempo, also after a change with the encoder
+static int selftest_bpm_display(void)
+{
+  char shown[16], expected[16];
+  int failed = 0;
+
+  for(int pass=0; pass<2; ++pass) {
+    if( pass == 1 ) {
+      EMU_INPUT_EncoderAdd(17, -3); // -0.3 BPM
+      run_ms(20);
+    }
+    float bpm = seq_core_bpm_preset_tempo[seq_core_bpm_preset_num];
+    int tenths = (int)(bpm*10 + 0.5f);
+    snprintf(expected, sizeof(expected), "%3d.%d", tenths / 10, tenths % 10);
+    bpm_display_read(shown);
+    int ok = EMU_MATRIX_BPMDisplayActive() && EMU_MATRIX_BPMEncoderVisible() && strcmp(shown, expected) == 0;
+    printf("%s: BPM display shows \"%s\" (tempo %s)\n", ok ? "ok  " : "FAIL", shown, expected);
+    failed |= !ok;
+  }
+  return failed;
+}
+
 static int file_exists(const char *fat_path)
 {
   char path[PATH_MAX];
@@ -114,7 +273,7 @@ static int file_exists(const char *fat_path)
 //  1st run, empty card: confirm the "create session" request like the user
 //          would do in the UI and check that the session files are written
 //  2nd run: the session must be found and loaded
-static int selftest(const char *sd_dir)
+static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
 {
   int failed = 0;
   static const char *session_files[] = {
@@ -177,6 +336,10 @@ static int selftest(const char *sd_dir)
         failed = 1;
 
       failed |= selftest_input();
+      if( blm || tpd )
+        failed |= selftest_matrix(blm, tpd);
+      if( bpm )
+        failed |= selftest_bpm_display();
     }
   }
 
@@ -204,6 +367,11 @@ static void usage(const char *prog)
           "  --run-for SEC     quit after SEC seconds (default: run until Ctrl-C)\n"
           "  --timing          print timing statistics of the sequencer thread every 5 seconds\n"
           "  --headless        no front panel window\n"
+          "  --blm             virtual 16x4 BLM on SR 17..21 (DIN SR 17/18)\n"
+          "  --tpd             virtual TPD (16x8 LEDs) on SR 22..27\n"
+          "  --bpm             tempo encoder and 4 digit BPM display (SR 28/29)\n"
+          "                    (they override BLM_*/TPD_*/BPM_DIGITS_* of MBSEQ_HW.V4; without these\n"
+          "                    options they are shown if MBSEQ_HW.V4 enables them)\n"
           "  --scale N         initial window size factor (default 1; the window is resizable)\n"
           "  --screenshot FILE save the front panel as BMP when quitting\n"
           "  --panel-test      click/turn panel elements via SDL events and check the result\n"
@@ -276,6 +444,7 @@ static int panel_test_step(double t)
 {
   static int step;
   static float bpm0;
+  static u16 blm_row0;
 
   switch( step ) {
   case 0: // wait until the session has been loaded
@@ -315,6 +484,33 @@ static int panel_test_step(double t)
       return -1;
     }
     printf("ok  : click on EDIT -> edit page\n");
+    if( !EMU_MATRIX_BLMActive() )
+      return 0;
+    blm_row0 = blm_green_row(0);
+    EMU_PANEL_TestEventPush("BLM:0:1", 0, 0, 1);
+    break;
+  case 6:
+    EMU_PANEL_TestEventPush("BLM:0:1", 0, 0, 0);
+    break;
+  case 7:
+    if( t < 6.0 ) return 1;
+    {
+      u16 row0 = blm_green_row(0);
+      int ok = row0 == (blm_row0 ^ 0x0002);
+      printf("%s: click on BLM row 1 column 2: LEDs %04x -> %04x\n", ok ? "ok  " : "FAIL", blm_row0, row0);
+      if( !ok ) return -1;
+    }
+    EMU_PANEL_TestEventPush("BLM:0:1", 0, 0, 1); // toggle back
+    break;
+  case 8:
+    EMU_PANEL_TestEventPush("BLM:0:1", 0, 0, 0);
+    break;
+  case 9:
+    if( t < 6.5 ) return 1;
+    if( blm_green_row(0) != blm_row0 ) {
+      printf("FAIL: second click on BLM: LEDs %04x\n", blm_green_row(0));
+      return -1;
+    }
     return 0;
   }
   ++step;
@@ -340,6 +536,21 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
     fprintf(stderr, "ERROR: --panel-test requires the front panel\n");
     return 1;
   }
+  // open the window once the hardware config (MBSEQ_HW.V4) is final, so
+  // that it gets the right size for the BLM/TPD section without resizing
+  // later (which not every SDL video backend handles); max. 5 s.
+  // Only required if there is a MBSEQ_HW.V4 which could enable them;
+  // with --blm/--tpd the size is known anyway.
+  int wait_for_hw = gui && !EMU_MATRIX_Forced() && file_exists("/MBSEQ_HW.V4");
+  if( wait_for_hw ) {
+    printf("Waiting for the firmware to read MBSEQ_HW.V4 before opening the window...\n");
+    fflush(stdout);
+  }
+  for(int i=0; wait_for_hw && i<500 && !quit_request && !EMU_MATRIX_ConfigApplied(); ++i) {
+    const struct timespec ms10 = { 0, 10000000L };
+    nanosleep(&ms10, NULL);
+  }
+
   if( gui && EMU_PANEL_Init(gui) < 0 ) {
     if( panel_test )
       return 1;
@@ -417,7 +628,7 @@ int main(int argc, char *argv[])
 {
   const char *sd_dir = NULL;
   const char *midi_name = "MIDIbox SEQ V4 Emu";
-  int gui = 1, scale = 1, panel_test = 0;
+  int gui = 1, scale = 1, panel_test = 0, force_blm = 0, force_tpd = 0, force_bpm = 0;
   const char *screenshot = NULL;
   int no_sd = 0, no_midi = 0, do_selftest = 0, print_lcd = 0, print_timing = 0, quiet = 0;
   double run_for_s = 0;
@@ -449,6 +660,12 @@ int main(int argc, char *argv[])
       if( scale < 1 ) scale = 1;
     } else if( strcmp(argv[i], "--screenshot") == 0 && i+1 < argc ) {
       screenshot = argv[++i];
+    } else if( strcmp(argv[i], "--blm") == 0 ) {
+      force_blm = 1;
+    } else if( strcmp(argv[i], "--tpd") == 0 ) {
+      force_tpd = 1;
+    } else if( strcmp(argv[i], "--bpm") == 0 ) {
+      force_bpm = 1;
     } else if( strcmp(argv[i], "--panel-test") == 0 ) {
       panel_test = 1;
     } else if( strcmp(argv[i], "--selftest") == 0 ) {
@@ -475,10 +692,13 @@ int main(int argc, char *argv[])
   }
 
   EMU_MIDI_DebugOutputEnable(!quiet);
+  EMU_MATRIX_ForceBLM(force_blm);
+  EMU_MATRIX_ForceTPD(force_tpd);
+  EMU_MATRIX_ForceBPM(force_bpm);
 
   if( do_selftest ) {
     EMU_TIMER_ManualModeSet(1);
-    return selftest(EMU_SD_RootGet());
+    return selftest(EMU_SD_RootGet(), force_blm, force_tpd, force_bpm);
   }
 
   if( !no_midi )

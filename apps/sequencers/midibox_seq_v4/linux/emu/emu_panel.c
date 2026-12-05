@@ -10,6 +10,10 @@
  * and optionally changed by MBSEQ_HW.V4). A button whose DIN pin is not
  * inside the scanned SR chain is drawn greyed out and does nothing.
  *
+ * Below the panel, the virtual 16x4 BLM, the TPD and (right of the TPD) the
+ * tempo encoder with the 4 digit BPM display are shown when they are
+ * enabled (--blm/--tpd/--bpm or MBSEQ_HW.V4, see emu_matrix.c).
+ *
  * Mouse:
  *   left button on a button     press while held
  *   right button on a button    latch / unlatch (to hold e.g. SELECT or FAST
@@ -64,7 +68,22 @@ extern volatile u8 mios32_srio_dout[MIOS32_SRIO_NUM_DOUT_PAGES][MIOS32_SRIO_NUM_
 #define ROW_Y(r)       (GP_BTN_Y + BTN_H + 64 + (r)*58)
 
 #define PANEL_W        (2*MARGIN_X + 2*LCD_W + LCD_GAP)
-#define PANEL_H        (ROW_Y(3) + 16)
+#define PANEL_BASE_H   (ROW_Y(3) + 16)
+
+// virtual BLM/TPD section below the panel
+#define EXT_Y          (PANEL_BASE_H + 30)
+#define EXT_H          (30 + 4*BLM_PITCH + 24)
+#define BLM_PITCH      28
+#define BLM_CELL       22
+#define BLM_X          (MARGIN_X + LCD_BORDER + 24)
+#define TPD_PITCH      14
+#define TPD_X          (MARGIN_X + LCD_W + LCD_GAP + LCD_BORDER + 24)
+#define TEMPO_X        (TPD_X + 16*TPD_PITCH + 44)   // right of the TPD
+#define TEMPO_Y        (EXT_Y + 30 + 2*BLM_PITCH - 10) // centre line
+
+static int panel_h = PANEL_BASE_H;
+static int ext_visible;
+#define PANEL_H        panel_h
 
 // x centre of column 0..15 (aligned with the GP encoders below the LCDs)
 static int col_x(float col)
@@ -85,6 +104,8 @@ typedef struct {
   float col;
   int row;           // -1: GP button row, 0..2: control rows
   int gp;            // GP button number (0..15) for the GP LED, else -1
+  int blm_row;       // BLM cell: row 0..3 and column 0..15 (din == NULL)
+  int blm_col;
   // state
   SDL_Rect rect;
   int pressed;       // currently held by the mouse
@@ -153,6 +174,7 @@ static panel_button_t buttons[] = {
 #define NUM_BUTTONS ((int)(sizeof(buttons)/sizeof(buttons[0])))
 
 static panel_button_t gp_buttons[16];
+static panel_button_t blm_cells[4*16];
 static panel_encoder_t encoders[18];
 
 static SDL_Window *window;
@@ -174,6 +196,13 @@ static int mouse_x = -1, mouse_y = -1; // last position (logical coordinates)
 
 #define MIN_PRESS_MS 30  // a click must survive at least one SRIO scan + debouncing
 
+
+static int button_available(panel_button_t *b)
+{
+  if( !b->din )
+    return ext_visible && EMU_MATRIX_BLMActive();
+  return EMU_INPUT_ButtonAvailable(*b->din);
+}
 
 static u32 now_ms(void)
 {
@@ -346,9 +375,24 @@ static void layout(void)
     encoders[1+i] = (panel_encoder_t){ NULL, 1+i, col_x(i), GP_ENC_Y, ENC_R, 0 };
   }
 
+  for(int row=0; row<4; ++row)
+    for(int col=0; col<16; ++col) {
+      panel_button_t *b = &blm_cells[row*16 + col];
+      memset(b, 0, sizeof(*b));
+      b->label = "";
+      b->din = NULL;
+      b->gp = -1;
+      b->blm_row = row;
+      b->blm_col = col;
+      b->rect.x = BLM_X + col*BLM_PITCH;
+      b->rect.y = EXT_Y + 30 + row*BLM_PITCH;
+      b->rect.w = BLM_CELL;
+      b->rect.h = BLM_CELL;
+    }
+
   // datawheel right of Up/Down, BPM encoder in row 1
   encoders[0]  = (panel_encoder_t){ "Data", 0, col_x(15), (ROW_Y(1) + ROW_Y(2) + BTN_H)/2, WHEEL_R, 0 };
-  encoders[17] = (panel_encoder_t){ "BPM", 17, col_x(12), ROW_Y(1) + BTN_H/2, ENC_R, 0 };
+  encoders[17] = (panel_encoder_t){ "BPM", 17, TEMPO_X + 4*15 + 40, TEMPO_Y, ENC_R + 4, 0 };
 }
 
 
@@ -414,7 +458,7 @@ static void draw_led(int cx, int cy, int state, u8 r, u8 g, u8 b)
 
 static void draw_button(panel_button_t *b)
 {
-  int available = EMU_INPUT_ButtonAvailable(*b->din);
+  int available = button_available(b);
   int down = b->pressed || b->latched;
 
   if( !available )
@@ -460,6 +504,90 @@ static void draw_encoder(panel_encoder_t *e)
   }
 }
 
+// 7-segment digit: segments as SEQ_LED_DigitPatternGet() (bit 6..0 = a..g, bit 7 = dot)
+static void draw_7seg(int x, int y, u8 seg)
+{
+  const int w = 11, h = 22, t = 2;
+  struct { int bit, x, y, w, h; } s[8] = {
+    { 6, t, 0, w-2*t, t },           // a
+    { 5, w-t, t, t, h/2-t },         // b
+    { 4, w-t, h/2+1, t, h/2-t },     // c
+    { 3, t, h, w-2*t, t },           // d
+    { 2, 0, h/2+1, t, h/2-t },       // e
+    { 1, 0, t, t, h/2-t },           // f
+    { 0, t, h/2, w-2*t, t },         // g
+    { 7, w+2, h, t, t },             // dot
+  };
+  for(int i=0; i<8; ++i) {
+    if( seg & (1 << s[i].bit) )
+      color(255, 40, 30);
+    else
+      color(38, 12, 11);
+    fill_rect(x + s[i].x, y + s[i].y, s[i].w, s[i].h);
+  }
+}
+
+static void draw_bpm_display(void)
+{
+  // right of the TPD, left of the tempo encoder
+  int x0 = TEMPO_X, y0 = TEMPO_Y - 11;
+  color(200, 200, 200);
+  draw_text("Tempo", TEMPO_X - 2, EXT_Y + 8, 1);
+  color(10, 10, 12);
+  fill_rect(x0 - 4, y0 - 4, 4*15 + 6, 32);
+  for(int d=0; d<4; ++d)
+    draw_7seg(x0 + d*15, y0, EMU_MATRIX_BPMDigitGet(d));
+}
+
+static void draw_matrix_section(void)
+{
+  color(55, 56, 62);
+  fill_rect(MARGIN_X, EXT_Y - 16, PANEL_W - 2*MARGIN_X, 2);
+
+  if( EMU_MATRIX_BLMActive() ) {
+    color(200, 200, 200);
+    draw_text("BLM 16x4", BLM_X, EXT_Y + 8, 1);
+    for(int row=0; row<4; ++row) {
+      char label[4];
+      snprintf(label, sizeof(label), "%d", row+1);
+      color(160, 160, 160);
+      draw_text(label, BLM_X - 16, EXT_Y + 30 + row*BLM_PITCH + (BLM_CELL-8)/2, 1);
+      for(int col=0; col<16; ++col) {
+        panel_button_t *b = &blm_cells[row*16 + col];
+        int led = EMU_MATRIX_BLMLedGet(row, col);
+        // the LED shines through the button: green, red, both = yellow
+        u8 r = (led & 2) ? 255 : 0, g = (led & 1) ? 210 : 0;
+        if( !led ) { r = 70; g = 70; }
+        color(r, g, led ? 30 : 76);
+        SDL_RenderFillRect(renderer, &b->rect);
+        if( b->pressed || b->latched ) {
+          color(240, 240, 240);
+          SDL_RenderDrawRect(renderer, &b->rect);
+          SDL_Rect inner = { b->rect.x+1, b->rect.y+1, b->rect.w-2, b->rect.h-2 };
+          if( b->latched ) color(240, 200, 60);
+          SDL_RenderDrawRect(renderer, &inner);
+        }
+      }
+    }
+  }
+
+  if( EMU_MATRIX_TPDActive() ) {
+    color(200, 200, 200);
+    draw_text("TPD", TPD_X, EXT_Y + 8, 1);
+    color(10, 10, 12);
+    fill_rect(TPD_X - 6, EXT_Y + 24, 16*TPD_PITCH + 12, 8*TPD_PITCH + 12);
+    for(int row=0; row<8; ++row)
+      for(int col=0; col<16; ++col) {
+        int led = EMU_MATRIX_TPDLedGet(row, col);
+        if( led == 3 )      color(255, 210, 40);
+        else if( led == 2 ) color(255, 50, 40);
+        else if( led == 1 ) color(60, 230, 60);
+        else                color(40, 40, 44);
+        fill_circle(TPD_X + col*TPD_PITCH + TPD_PITCH/2, EXT_Y + 30 + row*TPD_PITCH + TPD_PITCH/2, 5);
+      }
+  }
+}
+
 static void render_frame(void)
 {
   color(32, 33, 38);
@@ -496,7 +624,13 @@ static void render_frame(void)
     draw_button(&buttons[i]);
 
   draw_encoder(&encoders[0]);
-  draw_encoder(&encoders[17]);
+  if( ext_visible && EMU_MATRIX_BPMEncoderVisible() )
+    draw_encoder(&encoders[17]);
+  if( ext_visible && EMU_MATRIX_BPMDisplayActive() )
+    draw_bpm_display();
+
+  if( ext_visible )
+    draw_matrix_section();
 }
 
 // everything the picture depends on; a frame is only drawn when it changes
@@ -506,6 +640,10 @@ typedef struct {
   u8 dout[MIOS32_SRIO_NUM_SR];
   u8 buttons[NUM_BUTTONS + 16];
   float enc_angle[18];
+  u8 ext_visible;
+  u8 blm[64];          // LED | pressed/latched
+  u8 tpd[8*16];
+  u8 bpm[5];
 } panel_snapshot_t;
 
 static panel_snapshot_t snapshot_prev;
@@ -522,13 +660,23 @@ static void snapshot_take(panel_snapshot_t *snap)
         EMU_LCD_GlyphGet(d, y, x, snap->lcd[d][y][x]);
   TASKS_LCDSemaphoreGive();
   for(int sr=0; sr<MIOS32_SRIO_NUM_SR; ++sr)
-    snap->dout[sr] = mios32_srio_dout[0][sr];
+    snap->dout[sr] = __atomic_load_n(&mios32_srio_dout[0][sr], __ATOMIC_RELAXED); // written by the RT thread
   for(int i=0; i<NUM_BUTTONS; ++i)
-    snap->buttons[i] = buttons[i].pressed | (buttons[i].latched << 1) | (EMU_INPUT_ButtonAvailable(*buttons[i].din) << 2);
+    snap->buttons[i] = buttons[i].pressed | (buttons[i].latched << 1) | (button_available(&buttons[i]) << 2);
   for(int i=0; i<16; ++i)
-    snap->buttons[NUM_BUTTONS+i] = gp_buttons[i].pressed | (gp_buttons[i].latched << 1) | (EMU_INPUT_ButtonAvailable(*gp_buttons[i].din) << 2);
+    snap->buttons[NUM_BUTTONS+i] = gp_buttons[i].pressed | (gp_buttons[i].latched << 1) | (button_available(&gp_buttons[i]) << 2);
   for(int i=0; i<18; ++i)
     snap->enc_angle[i] = encoders[i].angle;
+  for(int d=0; d<4; ++d)
+    snap->bpm[d] = EMU_MATRIX_BPMDigitGet(d);
+  snap->bpm[4] = EMU_MATRIX_BPMDisplayActive() | (EMU_MATRIX_BPMEncoderVisible() << 1);
+  snap->ext_visible = ext_visible | (EMU_MATRIX_BLMActive() << 1) | (EMU_MATRIX_TPDActive() << 2);
+  if( ext_visible ) {
+    for(int i=0; i<64; ++i)
+      snap->blm[i] = EMU_MATRIX_BLMLedGet(i/16, i%16) | (blm_cells[i].pressed << 2) | (blm_cells[i].latched << 3);
+    for(int i=0; i<8*16; ++i)
+      snap->tpd[i] = EMU_MATRIX_TPDLedGet(i/16, i%16);
+  }
 }
 
 void EMU_PANEL_Render(void)
@@ -538,9 +686,37 @@ void EMU_PANEL_Render(void)
   if( !panel_ready )
     return;
 
+  // the BLM/TPD section appears when the firmware enables the devices
+  // (after MBSEQ_HW.V4 has been read): grow the window
+  // (normally the window has the right size from the beginning: it is
+  // created after MBSEQ_HW.V4 has been read, see emu_main.c)
+  int want_ext = EMU_MATRIX_BLMActive() || EMU_MATRIX_TPDActive() ||
+                 EMU_MATRIX_BPMDisplayActive() || EMU_MATRIX_BPMEncoderVisible();
+  if( want_ext != ext_visible ) {
+    int new_h = (want_ext || EMU_MATRIX_Forced()) ? (EXT_Y + EXT_H) : PANEL_BASE_H;
+    if( new_h != panel_h ) {
+      int w, h;
+      SDL_GetWindowSize(window, &w, &h);
+      SDL_SetWindowSize(window, w, (int)((float)h * new_h / panel_h + 0.5f));
+      panel_h = new_h;
+      SDL_RenderSetLogicalSize(renderer, PANEL_W, panel_h);
+    }
+    ext_visible = want_ext;
+    redraw_request = 1;
+  }
+
+  // max. 30 frames per second: enough for LEDs and LCDs, and while playing
+  // (TPD meters) nearly every frame changes - this halves the CPU time taken
+  // from the sequencer threads
+  static u32 last_frame_ms;
+  u32 t = now_ms();
+  if( !redraw_request && (u32)(t - last_frame_ms) < 33 )
+    return;
+
   snapshot_take(&snap);
   if( !redraw_request && memcmp(&snap, &snapshot_prev, sizeof(snap)) == 0 )
     return;
+  last_frame_ms = t;
   snapshot_prev = snap;
   redraw_request = 0;
 
@@ -562,6 +738,10 @@ static panel_button_t *button_at(int x, int y)
   for(int i=0; i<NUM_BUTTONS; ++i)
     if( SDL_PointInRect(&p, &buttons[i].rect) )
       return &buttons[i];
+  if( ext_visible && EMU_MATRIX_BLMActive() )
+    for(int i=0; i<64; ++i)
+      if( SDL_PointInRect(&p, &blm_cells[i].rect) )
+        return &blm_cells[i];
   return NULL;
 }
 
@@ -569,6 +749,8 @@ static panel_encoder_t *encoder_at(int x, int y)
 {
   for(int i=0; i<18; ++i) {
     panel_encoder_t *e = &encoders[i];
+    if( i == 17 && !(ext_visible && EMU_MATRIX_BPMEncoderVisible()) )
+      continue;
     int dx = x - e->x, dy = y - e->y;
     if( dx*dx + dy*dy <= (e->r+4)*(e->r+4) )
       return e;
@@ -578,7 +760,10 @@ static panel_encoder_t *encoder_at(int x, int y)
 
 static void button_update_pin(panel_button_t *b)
 {
-  EMU_INPUT_ButtonSet(*b->din, b->pressed || b->latched);
+  if( !b->din )
+    EMU_MATRIX_BLMButtonSet(b->blm_row, b->blm_col, b->pressed || b->latched);
+  else
+    EMU_INPUT_ButtonSet(*b->din, b->pressed || b->latched);
 }
 
 static void encoder_turn(panel_encoder_t *e, int inc)
@@ -608,7 +793,7 @@ s32 EMU_PANEL_Poll(void)
     case SDL_MOUSEBUTTONDOWN: {
       panel_button_t *b = button_at(ev.button.x, ev.button.y);
       panel_encoder_t *e;
-      if( b && EMU_INPUT_ButtonAvailable(*b->din) ) {
+      if( b && button_available(b) ) {
         if( ev.button.button == SDL_BUTTON_LEFT ) {
           b->pressed = 1;
           b->press_ms = t;
@@ -658,9 +843,9 @@ s32 EMU_PANEL_Poll(void)
   }
 
   // delayed releases
-  panel_button_t *all[2] = { buttons, gp_buttons };
-  int num[2] = { NUM_BUTTONS, 16 };
-  for(int k=0; k<2; ++k)
+  panel_button_t *all[3] = { buttons, gp_buttons, blm_cells };
+  int num[3] = { NUM_BUTTONS, 16, 64 };
+  for(int k=0; k<3; ++k)
     for(int i=0; i<num[k]; ++i) {
       panel_button_t *b = &all[k][i];
       if( b->release_pending && (u32)(t - b->press_ms) >= MIN_PRESS_MS ) {
@@ -702,6 +887,11 @@ s32 EMU_PANEL_TestEventPush(const char *label, int is_encoder, int value, int ph
     return SDL_PushEvent(&ev) == 1 ? 0 : -1;
   }
 
+  int blm_row, blm_col;
+  if( sscanf(label, "BLM:%d:%d", &blm_row, &blm_col) == 2 && blm_row >= 0 && blm_row < 4 && blm_col >= 0 && blm_col < 16 ) {
+    x = blm_cells[blm_row*16 + blm_col].rect.x + BLM_CELL/2;
+    y = blm_cells[blm_row*16 + blm_col].rect.y + BLM_CELL/2;
+  }
   for(int i=0; i<NUM_BUTTONS; ++i)
     if( strcmp(buttons[i].label, label) == 0 ) {
       x = buttons[i].rect.x + BTN_W/2;
@@ -730,6 +920,8 @@ s32 EMU_PANEL_Init(int scale)
     scale = 1;
 
   layout();
+  if( EMU_MATRIX_Forced() || EMU_MATRIX_Configured() )
+    panel_h = EXT_Y + EXT_H;
 
   if( SDL_Init(SDL_INIT_VIDEO) != 0 ) {
     fprintf(stderr, "ERROR: SDL_Init failed: %s\n", SDL_GetError());
@@ -805,6 +997,8 @@ void EMU_PANEL_Exit(void)
   for(int i=0; i<16; ++i)
     if( gp_buttons[i].pressed || gp_buttons[i].latched )
       EMU_INPUT_ButtonSet(*gp_buttons[i].din, 0);
+  for(int i=0; i<64; ++i)
+    EMU_MATRIX_BLMButtonSet(i/16, i%16, 0);
 
   for(int i=0; i<NUM_CIRCLES; ++i)
     if( circles[i].tex ) {

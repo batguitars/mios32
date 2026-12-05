@@ -16,6 +16,7 @@ extern "C" {
 // emu_tasks.c
 extern void EMU_Boot(void);
 extern void EMU_TickRT(void);
+extern void EMU_TickPeriod1mS(void);
 extern void EMU_TickLowPrio(void);
 extern void EMU_Tick1mS(void);
 extern s32  EMU_TasksStart(void);
@@ -52,6 +53,25 @@ extern s32  EMU_INPUT_ButtonSet(u32 pin, int pressed);
 extern s32  EMU_INPUT_ButtonAvailable(u32 pin);
 extern s32  EMU_INPUT_EncoderAdd(u32 encoder, s32 incrementer);
 extern void EMU_INPUT_RTHook(void);
+
+// emu_matrix.c (virtual 16x4 BLM and TPD)
+extern void EMU_MATRIX_ForceBLM(int enable);
+extern void EMU_MATRIX_ForceTPD(int enable);
+extern void EMU_MATRIX_ForceBPM(int enable);
+extern int  EMU_MATRIX_BPMDisplayActive(void);
+extern int  EMU_MATRIX_BPMEncoderVisible(void);
+extern u8   EMU_MATRIX_BPMDigitGet(int digit);
+extern int  EMU_MATRIX_Forced(void);
+extern int  EMU_MATRIX_ConfigApplied(void);
+extern int  EMU_MATRIX_Configured(void);
+extern void EMU_MATRIX_RTHook(void);
+extern void EMU_MATRIX_ScanBegin(void);
+extern void EMU_MATRIX_ScanEnd(void);
+extern int  EMU_MATRIX_BLMActive(void);
+extern int  EMU_MATRIX_TPDActive(void);
+extern void EMU_MATRIX_BLMButtonSet(int row, int col, int pressed);
+extern int  EMU_MATRIX_BLMLedGet(int row, int col);
+extern int  EMU_MATRIX_TPDLedGet(int row, int col);
 
 // emu_panel.c (SDL2 front panel)
 extern s32  EMU_PANEL_Init(int scale);

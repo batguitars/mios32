@@ -107,7 +107,7 @@ C_WARNINGS := -Wpointer-to-int-cast -Wint-to-pointer-cast -Wno-cpp
 # visible but don't fail (e.g. seq_ui_edit.c passes an enum* as u8*)
 WARNINGS += -Wno-error=incompatible-pointer-types
 
-CPPFLAGS += $(INCLUDES) $(DEFINES) $(shell pkg-config --cflags sdl2) -include emu/emu_prelude.h -MMD -MP
+CPPFLAGS += $(INCLUDES) $(DEFINES) $(shell pkg-config --cflags sdl2) -include emu/emu_prelude.h -D_GNU_SOURCE -MMD -MP
 CFLAGS   ?= -g -O1
 CFLAGS   += -std=gnu99 -fno-strict-aliasing -fcommon $(WARNINGS) $(C_WARNINGS)
 CXXFLAGS ?= -g -O1
@@ -157,12 +157,13 @@ check: $(TARGET)
 	rm -rf $(BUILD)/selftest-sd && mkdir -p $(BUILD)/selftest-sd
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
+	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd --blm --tpd --bpm
 
 # front panel: synthetic mouse events in an invisible window, on a copy of
 # the session created by "make check"
 check-gui: check
 	rm -rf $(BUILD)/panel-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/panel-sd
-	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 \
+	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel.bmp < /dev/null
 
 clean:

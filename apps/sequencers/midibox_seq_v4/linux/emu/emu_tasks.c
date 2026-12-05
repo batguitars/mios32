@@ -4,19 +4,27 @@
  *
  * EMU_Boot() follows the init sequence of programming_models/traditional/main.c
  *
- * The FreeRTOS tasks are mapped to two threads, by priority class:
+ * The FreeRTOS tasks are mapped to threads by their priority on the target
+ * (programming_models/traditional/main.c, ../mios32/tasks.c):
  *
  *  RT thread  (SCHED_FIFO if permitted, every 1 mS, absolute deadlines):
- *     tick hook (timestamp, SRIO scan), TASK_Hooks (DIN/ENC),
- *     TASK_MIDI_Hooks, TASK_MIDI, TASK_Period1mS
- *     -> everything which runs with higher priority on the target and
- *        determines the sequencer timing
+ *     tick hook (timestamp, SRIO scan), TASK_MIDI (prio +4),
+ *     TASK_Hooks + TASK_MIDI_Hooks (DIN/ENC/MIDI receive, prio +3)
+ *     -> everything which determines the sequencer timing
+ *
+ *  Period1mS thread (normal priority, every 1 mS, absolute deadlines):
+ *     TASK_Period1mS (prio +2): pattern changes, LED/menu handlers.
+ *     It takes the SD Card mutex every mS (SEQ_PATTERN_Handler), so it
+ *     must not run in the RT thread: saving or creating a session holds
+ *     the mutex for a second (on the target it has the same priority as
+ *     the task which accesses the SD Card).
  *
  *  LowPrio thread (normal priority, 1 mS delay between runs):
- *     TASK_Period1mS_LowPrio (incl. SD Card access, LCD), Period1S, idle hook
+ *     TASK_Period1mS_LowPrio (prio +2, incl. SD Card access, LCD),
+ *     Period1S, idle hook
  *
- * Like vTaskDelayUntil() in main.c, the RT thread catches up after short
- * delays and resynchronises if it is more than 5 mS behind.
+ * Like vTaskDelayUntil() in main.c, the periodic threads catch up after
+ * short delays and resynchronise if they are more than 5 mS behind.
  *
  * On the target the RT tasks are never interrupted by the low priority
  * task; here both threads can run in parallel. Shared data is protected by
@@ -43,7 +51,7 @@
 #define NSEC_PER_MS 1000000L
 
 static atomic_int tasks_running;
-static pthread_t rt_thread, lowprio_thread;
+static pthread_t rt_thread, period1ms_thread, lowprio_thread;
 static int rt_thread_is_fifo;
 
 // timing statistics of the RT thread
@@ -112,13 +120,22 @@ void EMU_TickRT(void)
   MIOS32_DIN_Handler(APP_DIN_NotifyToggle);
   MIOS32_ENC_Handler(APP_ENC_NotifyChange);
   EMU_INPUT_RTHook(); // encoders of the emulated control surface
+  EMU_MATRIX_RTHook(); // --blm/--tpd configuration after MBSEQ_HW.V4
 
   // TASK_MIDI_Hooks()
   MIOS32_MIDI_Periodic_mS();
   MIOS32_MIDI_Receive_Handler(APP_MIDI_NotifyPackage);
 
-  // ../mios32/tasks.c
+  // ../mios32/tasks.c: TASK_MIDI()
   SEQ_TASK_MIDI();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// One run of TASK_Period1mS (see the thread mapping above)
+/////////////////////////////////////////////////////////////////////////////
+void EMU_TickPeriod1mS(void)
+{
   SEQ_TASK_Period1mS();
 }
 
@@ -147,6 +164,7 @@ void EMU_Tick1mS(void)
 {
   EMU_TIMER_Advance(1000); // timers in manual mode
   EMU_TickRT();
+  EMU_TickPeriod1mS();
   EMU_TickLowPrio();
 }
 
@@ -200,6 +218,26 @@ static void *rt_thread_func(void *arg)
   return NULL;
 }
 
+static void *period1ms_thread_func(void *arg)
+{
+  struct timespec next, now;
+
+  clock_gettime(CLOCK_MONOTONIC, &next);
+
+  while( tasks_running ) {
+    timespec_add_ns(&next, NSEC_PER_MS);
+    while( clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR );
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if( timespec_diff_us(&now, &next) > 5000 )
+      next = now; // like vTaskDelayUntil() in tasks.c
+
+    EMU_TickPeriod1mS();
+  }
+
+  return NULL;
+}
+
 static void *lowprio_thread_func(void *arg)
 {
   const struct timespec delay = { 0, NSEC_PER_MS };
@@ -240,9 +278,16 @@ s32 EMU_TasksStart(void)
     printf("Timing: real-time scheduling (SCHED_FIFO)\n");
   }
 
+  if( pthread_create(&period1ms_thread, NULL, period1ms_thread_func, NULL) != 0 ) {
+    tasks_running = 0;
+    pthread_join(rt_thread, NULL);
+    return -1;
+  }
+
   if( pthread_create(&lowprio_thread, NULL, lowprio_thread_func, NULL) != 0 ) {
     tasks_running = 0;
     pthread_join(rt_thread, NULL);
+    pthread_join(period1ms_thread, NULL);
     return -1;
   }
 
@@ -256,6 +301,7 @@ void EMU_TasksStop(void)
 
   tasks_running = 0;
   pthread_join(rt_thread, NULL);
+  pthread_join(period1ms_thread, NULL);
   pthread_join(lowprio_thread, NULL);
 }
 

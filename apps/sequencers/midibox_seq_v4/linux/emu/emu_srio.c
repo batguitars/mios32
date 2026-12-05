@@ -12,6 +12,8 @@
 
 #include <mios32.h>
 
+#include "emu.h"
+
 // DOUT SR registers in reversed (!) order (since DMA doesn't provide a decrement address function)
 // Note that also the bits are in reversed order compared to PIC based MIOS
 volatile u8 mios32_srio_dout[MIOS32_SRIO_NUM_DOUT_PAGES][MIOS32_SRIO_NUM_SR];
@@ -54,11 +56,17 @@ s32 MIOS32_SRIO_ScanStart(void *_notify_hook)
   void (*srio_scan_finished_hook)(void) = _notify_hook;
   int i;
 
+  // virtual BLM: drive the button matrix with the previously latched DOUTs
+  EMU_MATRIX_ScanBegin();
+
   // in emulation, we can report new values immediately
   for(i=0; i<MIOS32_SRIO_NUM_SR; ++i) {
     mios32_srio_din_changed[i] |= mios32_srio_din[i] ^ mios32_srio_din_buffer[i];
     mios32_srio_din[i] = mios32_srio_din_buffer[i];
   }
+
+  // the DOUT values of the scan are latched now: virtual BLM/TPD LEDs
+  EMU_MATRIX_ScanEnd();
 
   if( srio_scan_finished_hook != NULL )
     srio_scan_finished_hook();
@@ -75,11 +83,11 @@ s32 MIOS32_SRIO_ScanNumSet(u8 new_num_sr)
 {
   if( new_num_sr < 1 || new_num_sr > MIOS32_SRIO_NUM_SR )
     return -1;
-  num_sr = new_num_sr;
+  __atomic_store_n(&num_sr, new_num_sr, __ATOMIC_RELAXED); // read by the panel thread
   return 0;
 }
 
 u8 MIOS32_SRIO_ScanNumGet(void)
 {
-  return num_sr;
+  return __atomic_load_n(&num_sr, __ATOMIC_RELAXED);
 }
