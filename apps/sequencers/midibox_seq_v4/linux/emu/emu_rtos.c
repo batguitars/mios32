@@ -105,6 +105,8 @@ static void EMU_RTOS_Init(void)
   pthread_mutexattr_t attr;
   pthread_mutexattr_init(&attr);
   pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+  // the RT thread takes the IRQ and MIDI OUT mutexes too: avoid priority inversion
+  pthread_mutexattr_setprotocol(&attr, PTHREAD_PRIO_INHERIT);
   pthread_mutex_init(&irq_mutex, &attr);
   pthread_mutex_init(&sdcard_mutex, &attr);
   pthread_mutex_init(&midiin_mutex, &attr);
