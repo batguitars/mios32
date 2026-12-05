@@ -455,10 +455,18 @@ static void lcd_print_if_changed(void)
 // --panel-test: clicks and turns via synthetic SDL mouse events while the
 // threads run (with SDL_VIDEODRIVER=offscreen no window is shown)
 // returns 1 while the test is in progress, 0 = passed, -1 = failed
+static void key(const char *fmt, int scancode, int down)
+{
+  char label[32];
+  snprintf(label, sizeof(label), fmt, scancode);
+  EMU_PANEL_TestEventPush(label, 0, 0, down);
+}
+
 static int panel_test_step(double t)
 {
   static int step;
   static float bpm0;
+  static double t_mark;
   static u16 blm_row0;
 
   switch( step ) {
@@ -499,8 +507,11 @@ static int panel_test_step(double t)
       return -1;
     }
     printf("ok  : click on EDIT -> edit page\n");
-    if( !EMU_MATRIX_BLMActive() )
-      return 0;
+    if( !EMU_MATRIX_BLMActive() ) {
+      step = 10; // keyboard tests
+      t_mark = t;
+      return 1;
+    }
     blm_row0 = blm_green_row(0);
     EMU_PANEL_TestEventPush("BLM:0:1", 0, 0, 1);
     break;
@@ -526,7 +537,50 @@ static int panel_test_step(double t)
       printf("FAIL: second click on BLM: LEDs %04x\n", blm_green_row(0));
       return -1;
     }
-    return 0;
+    t_mark = t;
+    break;
+
+  // keyboard: real SDL key events through the panel's key handler
+  case 10: key("KEY:%d", SDL_SCANCODE_F2, 1); t_mark = t; break;
+  case 11: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_F2, 0); t_mark = t; break;
+  case 12:
+    if( t < t_mark + 0.3 ) return 1;
+    if( !(ui_selected_tracks & (1 << 1)) ) {
+      printf("FAIL: F2 -> selected tracks %04x\n", ui_selected_tracks);
+      return -1;
+    }
+    printf("ok  : key F2 -> track 2 selected\n");
+    key("KEY:%d", SDL_SCANCODE_SPACE, 1); t_mark = t;
+    break;
+  case 13: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_SPACE, 0); t_mark = t; break;
+  case 14:
+    if( t < t_mark + 0.5 ) return 1;
+    if( !SEQ_BPM_IsRunning() ) {
+      printf("FAIL: Space didn't start the sequencer\n");
+      return -1;
+    }
+    key("KEY:%d", SDL_SCANCODE_SPACE, 1); t_mark = t;
+    break;
+  case 15: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_SPACE, 0); t_mark = t; break;
+  case 16:
+    if( t < t_mark + 0.5 ) return 1;
+    if( SEQ_BPM_IsRunning() ) {
+      printf("FAIL: second Space didn't stop the sequencer\n");
+      return -1;
+    }
+    printf("ok  : Space -> play, Space -> stop\n");
+    bpm0 = seq_core_bpm_preset_tempo[seq_core_bpm_preset_num];
+    EMU_PANEL_TestEventPush("TEXT:+", 0, 0, 1); // typed character, any keyboard layout
+    t_mark = t;
+    break;
+  case 17:
+    if( t < t_mark + 0.3 ) return 1;
+    {
+      float bpm1 = seq_core_bpm_preset_tempo[seq_core_bpm_preset_num];
+      int ok = (int)(bpm1*10 + 0.5f) == (int)(bpm0*10 + 0.5f) + 1;
+      printf("%s: key + -> tempo %.1f -> %.1f BPM\n", ok ? "ok  " : "FAIL", bpm0, bpm1);
+      return ok ? 0 : -1;
+    }
   }
   ++step;
   return 1;

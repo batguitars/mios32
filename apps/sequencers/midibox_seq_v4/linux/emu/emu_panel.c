@@ -21,6 +21,17 @@
  *   wheel over an encoder       turn (one step per notch)
  *   drag an encoder up/down     turn
  *
+ * Keyboard (keys hold the button while pressed, so combinations like
+ * SELECT + GP work; F12 or ? shows the list in the window):
+ *   Space        Play / Stop (toggles)
+ *   1..8, Q..I   GP buttons 1..16
+ *   F1..F4       Track 1..4,  Shift+F1..F4  Group 1..4
+ *   Esc / Enter / Tab   Exit / Select / Menu
+ *   Left/Right   datawheel,  Up/Down  Up/Down buttons
+ *   + / -        tempo (typed characters, any keyboard layout)
+ *   Shift        Fast (held)
+ *   Ctrl+C / Ctrl+V / Del   Copy / Paste / Clear
+ *
  * Runs in the main thread; the firmware runs in the task threads. LEDs and
  * LCD contents are read without locking (display only, like the hardware
  * which samples the shift registers asynchronously).
@@ -35,6 +46,7 @@
 
 #include <mios32.h>
 #include "seq_hwcfg.h"
+#include <seq_bpm.h>
 #include "tasks.h"
 
 #include "emu.h"
@@ -176,6 +188,9 @@ static panel_button_t buttons[] = {
 static panel_button_t gp_buttons[16];
 static panel_button_t blm_cells[4*16];
 static panel_encoder_t encoders[18];
+
+static int help_visible;              // keyboard help overlay (F12)
+static void draw_help(void);
 
 static SDL_Window *window;
 static SDL_Renderer *renderer;
@@ -631,6 +646,9 @@ static void render_frame(void)
 
   if( ext_visible )
     draw_matrix_section();
+
+  if( help_visible )
+    draw_help();
 }
 
 // everything the picture depends on; a frame is only drawn when it changes
@@ -644,6 +662,7 @@ typedef struct {
   u8 blm[64];          // LED | pressed/latched
   u8 tpd[8*16];
   u8 bpm[5];
+  u8 help;
 } panel_snapshot_t;
 
 static panel_snapshot_t snapshot_prev;
@@ -667,6 +686,7 @@ static void snapshot_take(panel_snapshot_t *snap)
     snap->buttons[NUM_BUTTONS+i] = gp_buttons[i].pressed | (gp_buttons[i].latched << 1) | (button_available(&gp_buttons[i]) << 2);
   for(int i=0; i<18; ++i)
     snap->enc_angle[i] = encoders[i].angle;
+  snap->help = help_visible;
   for(int d=0; d<4; ++d)
     snap->bpm[d] = EMU_MATRIX_BPMDigitGet(d);
   snap->bpm[4] = EMU_MATRIX_BPMDisplayActive() | (EMU_MATRIX_BPMEncoderVisible() << 1);
@@ -729,6 +749,205 @@ void EMU_PANEL_Render(void)
 // Input
 /////////////////////////////////////////////////////////////////////////////
 
+/////////////////////////////////////////////////////////////////////////////
+// Keyboard
+/////////////////////////////////////////////////////////////////////////////
+
+static panel_button_t *key_held[SDL_NUM_SCANCODES]; // button held by a key
+static int fast_by_shift;                           // FAST held by the Shift key
+
+static panel_button_t *button_by_label(const char *label)
+{
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    if( strcmp(buttons[i].label, label) == 0 )
+      return &buttons[i];
+  return NULL;
+}
+
+static void button_update_pin(panel_button_t *b);
+static void encoder_turn(panel_encoder_t *e, int inc);
+
+static void key_button_press(SDL_Scancode sc, panel_button_t *b, u32 t)
+{
+  if( !b || !button_available(b) )
+    return;
+  key_held[sc] = b;
+  b->pressed = 1;
+  b->press_ms = t;
+  b->release_pending = 0;
+  button_update_pin(b);
+}
+
+static void key_button_release(SDL_Scancode sc)
+{
+  panel_button_t *b = key_held[sc];
+  if( b ) {
+    key_held[sc] = NULL;
+    b->release_pending = 1; // after MIN_PRESS_MS (see EMU_PANEL_Poll)
+  }
+}
+
+static void keys_release_all(void)
+{
+  for(int sc=0; sc<SDL_NUM_SCANCODES; ++sc)
+    key_button_release((SDL_Scancode)sc);
+  fast_by_shift = 0;
+}
+
+static void key_down(const SDL_KeyboardEvent *k, u32 t)
+{
+  SDL_Scancode sc = k->keysym.scancode;
+  SDL_Keymod mod = SDL_GetModState();
+  int shift = (mod & KMOD_SHIFT) != 0, ctrl = (mod & KMOD_CTRL) != 0;
+
+  // encoders: key repeat turns further
+  switch( sc ) {
+  case SDL_SCANCODE_LEFT:        encoder_turn(&encoders[0], -1); return;
+  case SDL_SCANCODE_RIGHT:       encoder_turn(&encoders[0], +1); return;
+  default: break;
+  }
+
+  if( k->repeat )
+    return;
+
+  // help overlay
+  if( sc == SDL_SCANCODE_F12 ) {
+    help_visible = !help_visible;
+    return;
+  }
+  if( help_visible && sc == SDL_SCANCODE_ESCAPE ) {
+    help_visible = 0;
+    return;
+  }
+
+  // Shift alone = FAST; released again if Shift is used for a combination
+  if( sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ) {
+    if( !fast_by_shift ) {
+      fast_by_shift = 1;
+      key_button_press(sc, button_by_label("Fast"), t);
+    }
+    return;
+  }
+
+  panel_button_t *b = NULL;
+  static const SDL_Scancode gp_keys[16] = {
+    SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4,
+    SDL_SCANCODE_5, SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8,
+    SDL_SCANCODE_Q, SDL_SCANCODE_W, SDL_SCANCODE_E, SDL_SCANCODE_R,
+    SDL_SCANCODE_T, SDL_SCANCODE_Y, SDL_SCANCODE_U, SDL_SCANCODE_I,
+  };
+  for(int i=0; i<16; ++i)
+    if( sc == gp_keys[i] )
+      b = &gp_buttons[i];
+
+  if( sc >= SDL_SCANCODE_F1 && sc <= SDL_SCANCODE_F4 ) {
+    char label[8];
+    int n = sc - SDL_SCANCODE_F1 + 1;
+    if( shift ) {
+      // Shift+F1..F4 = Group: don't hold FAST at the same time
+      key_button_release(SDL_SCANCODE_LSHIFT);
+      key_button_release(SDL_SCANCODE_RSHIFT);
+      snprintf(label, sizeof(label), "Group%d", n);
+    } else {
+      snprintf(label, sizeof(label), "Track%d", n);
+    }
+    b = button_by_label(label);
+  }
+
+  switch( sc ) {
+  case SDL_SCANCODE_SPACE:
+    b = button_by_label(SEQ_BPM_IsRunning() ? "Stop" : "Play");
+    break;
+  case SDL_SCANCODE_ESCAPE:   b = button_by_label("Exit"); break;
+  case SDL_SCANCODE_RETURN:
+  case SDL_SCANCODE_KP_ENTER: b = button_by_label("Select"); break;
+  case SDL_SCANCODE_TAB:      b = button_by_label("Menu"); break;
+  case SDL_SCANCODE_UP:       b = button_by_label("Up"); break;
+  case SDL_SCANCODE_DOWN:     b = button_by_label("Down"); break;
+  case SDL_SCANCODE_DELETE:   b = button_by_label("Clear"); break;
+  case SDL_SCANCODE_C:        if( ctrl ) b = button_by_label("Copy"); break;
+  case SDL_SCANCODE_V:        if( ctrl ) b = button_by_label("Paste"); break;
+  default: break;
+  }
+
+  key_button_press(sc, b, t);
+}
+
+// characters which are on different keys depending on the layout:
+// + / - (tempo; '=' counts as '+' for US keyboards) and ? (help)
+static void text_input(const char *text)
+{
+  for(; *text; ++text) {
+    switch( *text ) {
+    case '+': case '=': encoder_turn(&encoders[17], +1); break;
+    case '-':           encoder_turn(&encoders[17], -1); break;
+    case '?':
+      help_visible = !help_visible;
+      // Shift was pressed for '?': don't keep FAST held
+      key_button_release(SDL_SCANCODE_LSHIFT);
+      key_button_release(SDL_SCANCODE_RSHIFT);
+      break;
+    }
+  }
+}
+
+static void key_up(const SDL_KeyboardEvent *k)
+{
+  SDL_Scancode sc = k->keysym.scancode;
+  if( sc == SDL_SCANCODE_LSHIFT || sc == SDL_SCANCODE_RSHIFT ) {
+    fast_by_shift = 0;
+    key_button_release(SDL_SCANCODE_LSHIFT);
+    key_button_release(SDL_SCANCODE_RSHIFT);
+    return;
+  }
+  key_button_release(sc);
+}
+
+static void draw_help(void)
+{
+  static const char *lines[] = {
+    "Keyboard (keys hold the button while pressed)",
+    "",
+    "Space          Play / Stop",
+    "1..8  Q..I     GP buttons 1..16",
+    "F1..F4         Track 1..4",
+    "Shift+F1..F4   Group 1..4",
+    "Esc            Exit",
+    "Enter          Select",
+    "Tab            Menu",
+    "Left / Right   Datawheel",
+    "Up / Down      Up / Down",
+    "+ / -          Tempo",
+    "Shift          Fast (held)",
+    "Ctrl+C/Ctrl+V  Copy / Paste",
+    "Del            Clear",
+    "",
+    "Mouse: click = press, right click = latch,",
+    "wheel/drag on encoders = turn",
+    "",
+    "F12 or Esc closes this help",
+  };
+  const int n = sizeof(lines)/sizeof(lines[0]);
+  const int scale = 2, lh = 9*scale;
+  int w = 46*6*scale + 40, h = n*lh + 40;
+  int x0 = (PANEL_W - w)/2, y0 = (PANEL_H - h)/2;
+
+  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(renderer, 0, 0, 0, 120);
+  SDL_Rect all = { 0, 0, PANEL_W, PANEL_H };
+  SDL_RenderFillRect(renderer, &all);
+  SDL_SetRenderDrawBlendMode(renderer, SDL_BLENDMODE_NONE);
+  color(24, 25, 30);
+  fill_rect(x0, y0, w, h);
+  color(120, 120, 130);
+  SDL_Rect frame = { x0, y0, w, h };
+  SDL_RenderDrawRect(renderer, &frame);
+  for(int i=0; i<n; ++i) {
+    if( i == 0 ) color(255, 220, 120); else color(225, 225, 230);
+    draw_text(lines[i], x0 + 20, y0 + 20 + i*lh, scale);
+  }
+}
+
 static panel_button_t *button_at(int x, int y)
 {
   SDL_Point p = { x, y };
@@ -788,6 +1007,20 @@ s32 EMU_PANEL_Poll(void)
 
     case SDL_WINDOWEVENT:
       redraw_request = 1; // exposed, resized, ...
+      if( ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST )
+        keys_release_all(); // no key-up events will arrive: don't leave buttons pressed
+      break;
+
+    case SDL_KEYDOWN:
+      key_down(&ev.key, t);
+      break;
+
+    case SDL_KEYUP:
+      key_up(&ev.key);
+      break;
+
+    case SDL_TEXTINPUT:
+      text_input(ev.text.text);
       break;
 
     case SDL_MOUSEBUTTONDOWN: {
@@ -871,6 +1104,24 @@ s32 EMU_PANEL_TestEventPush(const char *label, int is_encoder, int value, int ph
   if( !panel_ready )
     return -1;
 
+  // "KEY:<scancode>[:shift]": key down (phase 1) / up (phase 0)
+  if( label && strncmp(label, "TEXT:", 5) == 0 ) {
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_TEXTINPUT;
+    snprintf(ev.text.text, sizeof(ev.text.text), "%s", label + 5);
+    return SDL_PushEvent(&ev) == 1 ? 0 : -1;
+  }
+
+  int sc;
+  if( label && sscanf(label, "KEY:%d", &sc) == 1 ) {
+    memset(&ev, 0, sizeof(ev));
+    ev.type = phase ? SDL_KEYDOWN : SDL_KEYUP;
+    ev.key.state = phase ? SDL_PRESSED : SDL_RELEASED;
+    ev.key.keysym.scancode = (SDL_Scancode)sc;
+    ev.key.keysym.sym = SDL_GetKeyFromScancode((SDL_Scancode)sc);
+    return SDL_PushEvent(&ev) == 1 ? 0 : -1;
+  }
+
   if( is_encoder ) {
     if( value < 0 || value >= 18 )
       return -1;
@@ -946,6 +1197,7 @@ s32 EMU_PANEL_Init(int scale)
     return -1;
   }
   SDL_RenderSetLogicalSize(renderer, PANEL_W, PANEL_H);
+  SDL_StartTextInput(); // + - ? are taken from the typed characters (any keyboard layout)
 
   font_tex = font_texture_create();
   for(int d=0; d<EMU_LCD_NUM; ++d)

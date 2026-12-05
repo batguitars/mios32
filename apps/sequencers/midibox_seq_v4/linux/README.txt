@@ -54,6 +54,18 @@ Run:
            scanned SR chain are greyed out. Without a display the
            emulator continues headless.
 
+  Keys:    (hold the panel button while pressed; F12 or ? shows this list)
+             Space          Play / Stop        Esc     Exit
+             1..8, Q..I     GP buttons 1..16   Enter   Select
+             F1..F4         Track 1..4         Tab     Menu
+             Shift+F1..F4   Group 1..4         Del     Clear
+             Left / Right   Datawheel          Ctrl+C  Copy
+             Up / Down      Up / Down          Ctrl+V  Paste
+             + / -          Tempo              Shift   Fast (held)
+           GP keys are the two upper rows of a US layout (other layouts:
+           same key positions). When the window loses the focus, all keys
+           are released.
+
   BLM/TPD: the virtual 16x4 BLM and TPD are emulated at the shift
            register level (multiplexing, latch timing of the DIN/DOUT chain,
            polarity of TPD_ENABLED 1/2/3), shown below the front panel.
