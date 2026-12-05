@@ -23,6 +23,12 @@
  *     TASK_Period1mS_LowPrio (prio +2, incl. SD Card access, LCD),
  *     Period1S, idle hook
  *
+ * Period1mS and LowPrio have the same priority on the target: on the
+ * single core they are time-sliced, but never run at the same time. Here
+ * they take turns via prio2_mutex (one run of each at a time), which avoids
+ * races between them that can't happen on the hardware (e.g. the menu
+ * handler vs. the LCD handler). The RT thread never takes this mutex.
+ *
  * Like vTaskDelayUntil() in main.c, the periodic threads catch up after
  * short delays and resynchronise if they are more than 5 mS behind.
  *
@@ -62,6 +68,12 @@ static long stat_max_late_us;
 static atomic_long stat_interval_max_late_us; // reset by EMU_TasksStatsPrintInterval()
 
 static u16 lowprio_ms_ctr;
+
+// tasks with priority +2 (Period1mS, LowPrio) take turns, see above
+static pthread_mutex_t prio2_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// how late Period1mS runs (waiting for LowPrio or the SD Card mutex is normal)
+static long stat_p1ms_max_late_us;
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -228,11 +240,16 @@ static void *period1ms_thread_func(void *arg)
     timespec_add_ns(&next, NSEC_PER_MS);
     while( clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR );
 
+    pthread_mutex_lock(&prio2_mutex);
     clock_gettime(CLOCK_MONOTONIC, &now);
-    if( timespec_diff_us(&now, &next) > 5000 )
+    long late_us = timespec_diff_us(&now, &next);
+    if( late_us > stat_p1ms_max_late_us )
+      stat_p1ms_max_late_us = late_us;
+    if( late_us > 5000 )
       next = now; // like vTaskDelayUntil() in tasks.c
 
     EMU_TickPeriod1mS();
+    pthread_mutex_unlock(&prio2_mutex);
   }
 
   return NULL;
@@ -244,7 +261,9 @@ static void *lowprio_thread_func(void *arg)
 
   while( tasks_running ) {
     nanosleep(&delay, NULL); // vTaskDelay(): no catch up
+    pthread_mutex_lock(&prio2_mutex);
     EMU_TickLowPrio();
+    pthread_mutex_unlock(&prio2_mutex);
   }
 
   return NULL;
@@ -325,4 +344,5 @@ void EMU_TasksStatsPrint(FILE *f)
   fprintf(f, "Timing: %u ticks, %u started >1 mS late, %u resyncs (>5 mS), max. delay %ld uS%s; BPM timer resyncs: %u\n",
           (unsigned)stat_ticks, (unsigned)stat_late_ticks, (unsigned)stat_resyncs, stat_max_late_us,
           rt_thread_is_fifo ? " (SCHED_FIFO)" : "", (unsigned)EMU_TIMER_ResyncsGet());
+  fprintf(f, "        Period1mS task: max. delay %ld uS (UI/LED handling, not the sequencer)\n", stat_p1ms_max_late_us);
 }

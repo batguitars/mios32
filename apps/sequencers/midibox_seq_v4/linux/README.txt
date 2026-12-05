@@ -128,8 +128,13 @@ Files:
                     DAC), OSC (Phase 3)
 
 Known limitations:
-  - The firmware was written for one CPU where the low priority task never
-    interrupts the sequencer task. Here both run in parallel; ThreadSanitizer
-    reports data races in core (LCD/LED handlers reading sequencer state).
+  - The firmware was written for one CPU. Here the tasks run in parallel
+    threads; Period1mS and LowPrio (same priority on the target) take turns,
+    like on the single core. ThreadSanitizer still reports races between
+    the sequencer thread/timer and the UI tasks (e.g. LCD/LED handlers
+    reading sequencer state): these exist on the hardware as well (the
+    sequencer task interrupts the UI task at any time), they are not
+    caused by the emulation. The panel reads the LED registers without
+    locking, like the hardware shifts them out.
   - No OSC/Ethernet, no USB mass storage, no AOUT/CV hardware.
   - "memory <addr>" terminal command is disabled in the emulation.
