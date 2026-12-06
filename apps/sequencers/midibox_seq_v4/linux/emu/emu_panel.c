@@ -1340,8 +1340,10 @@ s32 EMU_PANEL_Init(int scale)
   sel_row_h = sel_row_wanted();
   extra_row = extra_row_wanted();
   layout();
+  ext_visible = EMU_MATRIX_BLMActive() || EMU_MATRIX_TPDActive() ||
+                EMU_MATRIX_BPMDisplayActive() || EMU_MATRIX_BPMEncoderVisible();
   panel_h = PANEL_BASE_H;
-  if( EMU_MATRIX_Forced() || EMU_MATRIX_Configured() )
+  if( ext_visible || EMU_MATRIX_Forced() || EMU_MATRIX_Configured() )
     panel_h = EXT_Y + EXT_H;
 
   if( SDL_Init(SDL_INIT_VIDEO) != 0 ) {
@@ -1350,7 +1352,7 @@ s32 EMU_PANEL_Init(int scale)
   }
 
   window = SDL_CreateWindow("MIDIbox SEQ V4 Emu", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED,
-                            PANEL_W*scale, PANEL_H*scale, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+                            PANEL_W*scale, PANEL_H*scale, SDL_WINDOW_HIDDEN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
   if( !window ) {
     fprintf(stderr, "ERROR: SDL_CreateWindow failed: %s\n", SDL_GetError());
     SDL_Quit();
@@ -1374,6 +1376,21 @@ s32 EMU_PANEL_Init(int scale)
     lcd_tex[d] = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, LCD_W, LCD_H);
   if( !font_tex || !lcd_tex[0] || !lcd_tex[1] )
     fprintf(stderr, "WARNING: SDL texture creation failed: %s\n", SDL_GetError());
+
+  // show the window only with a complete first frame: a window shown
+  // before it has been drawn displays undefined content (with GPU
+  // rendering often an old image, e.g. lit LEDs of a previous run)
+  render_frame();
+  SDL_RenderPresent(renderer);
+  SDL_ShowWindow(window);
+  // once mapped: fill both buffers (X11/Xwayland may show the window with
+  // a buffer that hasn't been drawn after mapping)
+  SDL_PumpEvents();
+  for(int i=0; i<2; ++i) {
+    render_frame();
+    SDL_RenderPresent(renderer);
+  }
+  redraw_request = 1;
 
   panel_ready = 1;
   return 0;

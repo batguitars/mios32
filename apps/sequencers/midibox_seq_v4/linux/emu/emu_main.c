@@ -868,17 +868,32 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
   }
   // open the window once the hardware config (MBSEQ_HW.V4) is final, so
   // that it gets the right size for the BLM/TPD section and the selection
-  // row without resizing later (which not every SDL video backend handles);
-  // max. 5 s. Only required if there is a MBSEQ_HW.V4 (also with
+  // row without resizing later (which not every SDL video backend handles).
+  // Only required if there is a MBSEQ_HW.V4 (also with
   // --blm/--tpd/--bpm: the file decides about the selection row).
   int wait_for_hw = gui && file_exists("/MBSEQ_HW.V4");
   if( wait_for_hw ) {
     printf("Waiting for the firmware to read MBSEQ_HW.V4 before opening the window...\n");
     fflush(stdout);
   }
-  for(int i=0; wait_for_hw && i<500 && !quit_request && !EMU_MATRIX_ConfigApplied(); ++i) {
+  // The firmware always gets there (file read, or no card/file): wait as
+  // long as it takes (a slow card, e.g. on a network share, needs more
+  // than the 3 s boot phase), max. 60 s
+  int waited_ms = 0;
+  for(; wait_for_hw && waited_ms<60000 && !quit_request && !EMU_MATRIX_ConfigApplied(); waited_ms += 10) {
     const struct timespec ms10 = { 0, 10000000L };
     nanosleep(&ms10, NULL);
+    if( waited_ms > 0 && (waited_ms % 5000) == 0 ) {
+      printf("  still waiting (%d s)...\n", waited_ms/1000);
+      fflush(stdout);
+    }
+  }
+  if( wait_for_hw && !quit_request ) {
+    if( EMU_MATRIX_ConfigApplied() )
+      printf("MBSEQ_HW.V4 read after %d.%d s\n", waited_ms/1000, (waited_ms%1000)/100);
+    else
+      printf("WARNING: MBSEQ_HW.V4 not read within %d s - opening the window with the default layout\n", waited_ms/1000);
+    fflush(stdout);
   }
 
   if( gui && EMU_PANEL_Init(gui) < 0 ) {
