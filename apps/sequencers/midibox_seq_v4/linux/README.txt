@@ -160,7 +160,9 @@ Self-tests ("make check"):
      its LED turns red).
   6. --stress-test: real threads, sequencer running, 20 pattern changes per
      second with mixer map coupling and load time logging (both send MIDI
-     from within a critical section); a watchdog fails on a deadlock
+     from within a critical section), and a MIDI file played in parallel
+     (its player reads from the SD Card in the MIDI task, with MIDI OUT
+     taken); a watchdog fails on a deadlock
   7. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
      uses keyboard shortcuts (incl. key + mouse on the same button, Shift
      for FAST) with synthetic SDL events while the real threads run; again

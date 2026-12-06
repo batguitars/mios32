@@ -12,8 +12,15 @@
  *     TASK_Hooks + TASK_MIDI_Hooks (DIN/ENC/MIDI receive, prio +3)
  *     -> everything which determines the sequencer timing
  *
- *  Period1mS thread (normal priority, every 1 mS, absolute deadlines):
+ *  Period1mS thread (normal priority, every 1 mS, after the RT tick):
  *     TASK_Period1mS (prio +2): pattern changes, LED/menu handlers.
+ *     Like on the target, where the MIDI task runs first after the tick
+ *     interrupt, a run starts when the RT thread has finished its tick (at
+ *     the latest 2 mS after the previous run, e.g. while the RT thread waits
+ *     for the SD Card). Started at the same time as the tick, the pattern
+ *     handler could take the SD Card mutex just before the MIDI file player
+ *     needs it, and then wait for MIDI OUT in its critical section (see
+ *     emu_rtos.c): a deadlock which needs exact timing on the target.
  *     It takes the SD Card mutex every mS (SEQ_PATTERN_Handler), so it
  *     must not run in the RT thread: saving or creating a session holds
  *     the mutex for a second (on the target it has the same priority as
@@ -29,8 +36,8 @@
  * races between them that can't happen on the hardware (e.g. the menu
  * handler vs. the LCD handler). The RT thread never takes this mutex.
  *
- * Like vTaskDelayUntil() in main.c, the periodic threads catch up after
- * short delays and resynchronise if they are more than 5 mS behind.
+ * Like vTaskDelayUntil() in main.c, the RT thread catches up after short
+ * delays and resynchronises if it is more than 5 mS behind.
  *
  * On the target the RT tasks are never interrupted by the low priority
  * task; here both threads can run in parallel. Shared data is protected by
@@ -74,6 +81,11 @@ static pthread_mutex_t prio2_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // how late Period1mS runs (waiting for LowPrio or the SD Card mutex is normal)
 static long stat_p1ms_max_late_us;
+
+// end of each RT tick, for the Period1mS thread
+static pthread_mutex_t rt_done_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t rt_done_cond;
+static u32 rt_done_ctr;
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -121,6 +133,10 @@ void EMU_Boot(void)
 /////////////////////////////////////////////////////////////////////////////
 void EMU_TickRT(void)
 {
+  // the other threads don't enter critical sections or take the task
+  // mutexes while the tick runs (like on the target, see emu_rtos.c)
+  EMU_RTOS_RTTaskBegin();
+
   // vApplicationTickHook()
   MIOS32_TIMESTAMP_Inc();
   APP_SRIO_ServicePrepare();
@@ -140,6 +156,8 @@ void EMU_TickRT(void)
 
   // ../mios32/tasks.c: TASK_MIDI()
   SEQ_TASK_MIDI();
+
+  EMU_RTOS_RTTaskEnd();
 }
 
 
@@ -243,6 +261,11 @@ static void *rt_thread_func(void *arg)
     }
 
     EMU_TickRT();
+
+    pthread_mutex_lock(&rt_done_mutex);
+    ++rt_done_ctr;
+    pthread_cond_signal(&rt_done_cond);
+    pthread_mutex_unlock(&rt_done_mutex);
   }
 
   return NULL;
@@ -250,21 +273,27 @@ static void *rt_thread_func(void *arg)
 
 static void *period1ms_thread_func(void *arg)
 {
-  struct timespec next, now;
+  struct timespec last, now, deadline;
+  u32 seen = 0;
 
-  clock_gettime(CLOCK_MONOTONIC, &next);
+  clock_gettime(CLOCK_MONOTONIC, &last);
 
   while( tasks_running ) {
-    timespec_add_ns(&next, NSEC_PER_MS);
-    while( clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR );
+    // next RT tick done, at the latest 2 mS after the previous run
+    deadline = last;
+    timespec_add_ns(&deadline, 2 * NSEC_PER_MS);
+    pthread_mutex_lock(&rt_done_mutex);
+    while( rt_done_ctr == seen && tasks_running &&
+           pthread_cond_timedwait(&rt_done_cond, &rt_done_mutex, &deadline) != ETIMEDOUT );
+    seen = rt_done_ctr;
+    pthread_mutex_unlock(&rt_done_mutex);
 
     pthread_mutex_lock(&prio2_mutex);
     clock_gettime(CLOCK_MONOTONIC, &now);
-    long late_us = timespec_diff_us(&now, &next);
+    long late_us = timespec_diff_us(&now, &last) - 1000; // vs. the 1 mS period
     if( late_us > stat_p1ms_max_late_us )
       stat_p1ms_max_late_us = late_us;
-    if( late_us > 5000 )
-      next = now; // like vTaskDelayUntil() in tasks.c
+    last = now;
 
     EMU_TickPeriod1mS();
     pthread_mutex_unlock(&prio2_mutex);
@@ -293,6 +322,12 @@ s32 EMU_TasksStart(void)
   struct sched_param param;
 
   tasks_running = 1;
+
+  pthread_condattr_t cattr;
+  pthread_condattr_init(&cattr);
+  pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+  pthread_cond_init(&rt_done_cond, &cattr);
+  pthread_condattr_destroy(&cattr);
 
   // try real-time scheduling for the sequencer timing
   pthread_attr_init(&attr);

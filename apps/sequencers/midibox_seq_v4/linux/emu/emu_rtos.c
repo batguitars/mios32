@@ -8,15 +8,31 @@
  * since on the target both prevent the sequencer tasks from preempting each
  * other, and the emulation runs those tasks in real threads.
  *
- * Lock order: an outermost portENTER_CRITICAL() takes the MIDI OUT mutex
- * before the IRQ mutex. SEQ_TASK_MIDI holds MIDI OUT and then disables IRQs
- * (SEQ_BPM_ChkReq*()), while SEQ_PATTERN_Handler() sends MIDI from within its
- * critical section (mixer map coupling, debug messages): with the opposite
- * order both threads would wait for each other forever. On the target a
- * lower priority task only runs while the MIDI task waits, so MIDI OUT is
- * always free there - waiting for it here gives the same situation.
- * MIOS32_IRQ_Disable() doesn't do this: the timer/SRIO "interrupts" use it
- * and must not wait for the MIDI task.
+ * The RT task mutex models the priorities of the target, where the MIDI
+ * task (prio +4, emu_tasks.c: EMU_TickRT()) preempts the other tasks:
+ *  - the RT thread holds it while it runs a tick, and releases it while it
+ *    waits for one of the mutexes below (on the target, lower priority
+ *    tasks run while the MIDI task waits)
+ *  - an outermost portENTER_CRITICAL() takes it before the IRQ mutex: no
+ *    critical section runs in parallel to the RT tick (on the target the
+ *    MIDI task doesn't run during a critical section). Without this, the
+ *    RT thread could hold MIDI OUT and wait for the IRQ mutex
+ *    (SEQ_BPM_ChkReq*()) while a critical section waits for MIDI OUT
+ *    (SEQ_PATTERN_Load() sends program changes).
+ *  - other threads take a mutex only at a moment when the RT tick doesn't
+ *    run (on the target a lower priority task can't take one while the MIDI
+ *    task runs). Otherwise SEQ_PATTERN_Handler() could take the SD Card
+ *    mutex during the tick and then wait for the critical section, while
+ *    the MIDI file player (SEQ_MIDPLY_Tick(), MIDI OUT taken) waits for the
+ *    SD Card mutex: SEQ_PATTERN_Load() would then wait for MIDI OUT within
+ *    the critical section forever. On the target this needs the MIDI task to
+ *    start exactly between MUTEX_SDCARD_TAKE and portENTER_CRITICAL() in
+ *    SEQ_PATTERN_Handler(); the emulation keeps that window as small.
+ * Earlier versions took the MIDI OUT mutex in portENTER_CRITICAL(), which
+ * deadlocked with the MIDI file player (SD Card -> MIDI OUT in the 1 mS
+ * task, MIDI OUT -> SD Card in the RT thread).
+ * MIOS32_IRQ_Disable() doesn't take the RT task mutex: the timer/SRIO
+ * "interrupts" use it and must not wait for the MIDI task.
  */
 
 #include <dlfcn.h> // dladdr(): -D_GNU_SOURCE in the Makefile (the prelude includes system headers first)
@@ -28,12 +44,14 @@
 
 #include <mios32.h>
 #include "tasks.h"
+#include "emu.h"
 
 static pthread_mutex_t irq_mutex;
 static pthread_mutex_t sdcard_mutex;
 static pthread_mutex_t midiin_mutex;
 static pthread_mutex_t midiout_mutex;
 static pthread_mutex_t lcd_mutex;
+static pthread_mutex_t rt_task_mutex; // see above
 
 // Diagnostics (EMU_LOCK_DEBUG=1): reports locks which are held for more
 // than 20 mS, with the code address of the outermost lock call
@@ -45,13 +63,17 @@ typedef struct {
   struct timespec t0;
 } lock_info_t;
 
-// per thread: IRQ mutex nesting, and for each nested critical section
-// whether it took the MIDI OUT mutex (bit 0 = innermost)
+// per thread: IRQ mutex nesting, whether the outermost critical section
+// took the RT task mutex, and how often the thread holds the RT task mutex
 static __thread int irq_depth;
-static __thread unsigned long long crit_took_midiout;
+static __thread int crit_took_rt_task;
+static __thread int rt_task_depth;
+// per thread nesting of the task mutexes (for recursive takes)
+static __thread int sdcard_depth, midiin_depth, midiout_depth, lcd_depth;
 
 static lock_info_t irq_info = { "IRQ/critical" }, sdcard_info = { "SD Card" },
-  midiin_info = { "MIDI IN" }, midiout_info = { "MIDI OUT" }, lcd_info = { "LCD" };
+  midiin_info = { "MIDI IN" }, midiout_info = { "MIDI OUT" }, lcd_info = { "LCD" },
+  rt_task_info = { "RT task" };
 static int lock_debug = -1;
 
 static void report(const char *what, lock_info_t *li, long us, void *caller)
@@ -112,6 +134,7 @@ static void EMU_RTOS_Init(void)
   pthread_mutex_init(&midiin_mutex, &attr);
   pthread_mutex_init(&midiout_mutex, &attr);
   pthread_mutex_init(&lcd_mutex, &attr);
+  pthread_mutex_init(&rt_task_mutex, &attr);
   pthread_mutexattr_destroy(&attr);
 
   const char *dbg = getenv("EMU_LOCK_DEBUG");
@@ -150,26 +173,45 @@ void vPortFree(void *pv)
   free(pv);
 }
 
+/////////////////////////////////////////////////////////////////////////////
+// RT task mutex (see top of file)
+/////////////////////////////////////////////////////////////////////////////
+void EMU_RTOS_RTTaskBegin(void)
+{
+  LOCK(rt_task_mutex, rt_task_info);
+  ++rt_task_depth;
+}
+
+void EMU_RTOS_RTTaskEnd(void)
+{
+  --rt_task_depth;
+  UNLOCK(rt_task_mutex, rt_task_info);
+}
+
 void portENTER_CRITICAL(void)
 {
-  // lock order MIDI OUT -> IRQ (see top of file); not if IRQs are already
-  // disabled by this thread, since that would reverse the order
-  int take_midiout = (irq_depth == 0);
-  if( take_midiout )
-    LOCK(midiout_mutex, midiout_info);
+  // lock order RT task -> IRQ; only the outermost level (if IRQs are already
+  // disabled by this thread, waiting for the RT task would reverse the order)
+  int take_rt_task = (irq_depth == 0);
+  if( take_rt_task ) {
+    LOCK(rt_task_mutex, rt_task_info);
+    ++rt_task_depth;
+  }
   LOCK(irq_mutex, irq_info);
-  ++irq_depth;
-  crit_took_midiout = (crit_took_midiout << 1) | (unsigned)take_midiout;
+  if( irq_depth++ == 0 )
+    crit_took_rt_task = take_rt_task;
 }
 
 void portEXIT_CRITICAL(void)
 {
-  int took_midiout = crit_took_midiout & 1;
-  crit_took_midiout >>= 1;
-  --irq_depth;
+  int release_rt_task = (--irq_depth == 0) && crit_took_rt_task;
+  if( irq_depth == 0 )
+    crit_took_rt_task = 0;
   UNLOCK(irq_mutex, irq_info);
-  if( took_midiout )
-    UNLOCK(midiout_mutex, midiout_info);
+  if( release_rt_task ) {
+    --rt_task_depth;
+    UNLOCK(rt_task_mutex, rt_task_info);
+  }
 }
 
 void taskYIELD(void)
@@ -181,17 +223,79 @@ void taskYIELD(void)
 /////////////////////////////////////////////////////////////////////////////
 // Mutexes of core/tasks.h
 /////////////////////////////////////////////////////////////////////////////
-void TASKS_SDCardSemaphoreTake(void) { LOCK(sdcard_mutex, sdcard_info); }
-void TASKS_SDCardSemaphoreGive(void) { UNLOCK(sdcard_mutex, sdcard_info); }
+// Takes a task mutex like a task of the given priority would on the target
+// (see top of file). Never blocks on one mutex while holding the other, so
+// these waits can't deadlock with each other.
+static void task_mutex_take(pthread_mutex_t *m, lock_info_t *li, int *depth, void *caller)
+{
+  if( *depth > 0 || irq_depth > 0 ) {
+    // recursive take, or within a critical section / with IRQs disabled:
+    // there the target can't switch tasks either
+    lock_dbg(m, li, caller);
+  } else if( rt_task_depth > 0 ) {
+    // RT thread (critical sections have irq_depth > 0): if the mutex isn't
+    // free, let the other threads run while waiting for it
+    if( pthread_mutex_trylock(m) == 0 ) {
+      lock_dbg(m, li, caller); // recursive: no wait (for the lock diagnostics)
+      pthread_mutex_unlock(m); // drop the count of the trylock
+    } else {
+      int n = rt_task_depth;
+      for(int i=0; i<n; ++i)
+        UNLOCK(rt_task_mutex, rt_task_info);
+      rt_task_depth = 0;
+      for(;;) {
+        lock_dbg(m, li, caller);
+        if( pthread_mutex_trylock(&rt_task_mutex) == 0 )
+          break; // both taken
+        // a critical section of another thread runs: wait for its end
+        // without holding m (it may take m)
+        unlock_dbg(m, li);
+        pthread_mutex_lock(&rt_task_mutex);
+        pthread_mutex_unlock(&rt_task_mutex);
+      }
+      // hold the RT task mutex n times again (recursive: no wait), then drop
+      // the extra count of the trylock
+      for(int i=0; i<n; ++i)
+        LOCK(rt_task_mutex, rt_task_info);
+      pthread_mutex_unlock(&rt_task_mutex);
+      rt_task_depth = n;
+    }
+  } else {
+    // other threads: take it at a moment when the RT tick doesn't run
+    for(;;) {
+      lock_dbg(m, li, caller);
+      if( pthread_mutex_trylock(&rt_task_mutex) == 0 ) {
+        pthread_mutex_unlock(&rt_task_mutex);
+        break;
+      }
+      unlock_dbg(m, li);
+      pthread_mutex_lock(&rt_task_mutex); // wait for the end of the tick
+      pthread_mutex_unlock(&rt_task_mutex);
+    }
+  }
+  ++*depth;
+}
 
-void TASKS_MIDIINSemaphoreTake(void) { LOCK(midiin_mutex, midiin_info); }
-void TASKS_MIDIINSemaphoreGive(void) { UNLOCK(midiin_mutex, midiin_info); }
+static void task_mutex_give(pthread_mutex_t *m, lock_info_t *li, int *depth)
+{
+  --*depth;
+  unlock_dbg(m, li);
+}
 
-void TASKS_MIDIOUTSemaphoreTake(void) { LOCK(midiout_mutex, midiout_info); }
-void TASKS_MIDIOUTSemaphoreGive(void) { UNLOCK(midiout_mutex, midiout_info); }
+#define TASK_TAKE(name) task_mutex_take(&name##_mutex, &name##_info, &name##_depth, __builtin_return_address(0))
+#define TASK_GIVE(name) task_mutex_give(&name##_mutex, &name##_info, &name##_depth)
 
-void TASKS_LCDSemaphoreTake(void) { LOCK(lcd_mutex, lcd_info); }
-void TASKS_LCDSemaphoreGive(void) { UNLOCK(lcd_mutex, lcd_info); }
+void TASKS_SDCardSemaphoreTake(void) { TASK_TAKE(sdcard); }
+void TASKS_SDCardSemaphoreGive(void) { TASK_GIVE(sdcard); }
+
+void TASKS_MIDIINSemaphoreTake(void) { TASK_TAKE(midiin); }
+void TASKS_MIDIINSemaphoreGive(void) { TASK_GIVE(midiin); }
+
+void TASKS_MIDIOUTSemaphoreTake(void) { TASK_TAKE(midiout); }
+void TASKS_MIDIOUTSemaphoreGive(void) { TASK_GIVE(midiout); }
+
+void TASKS_LCDSemaphoreTake(void) { TASK_TAKE(lcd); }
+void TASKS_LCDSemaphoreGive(void) { TASK_GIVE(lcd); }
 
 // used by BLM_SCALAR_MASTER (see mios32_config.h)
 void TASKS_MUTEX_MIDIOUT_Take(void)   { TASKS_MIDIOUTSemaphoreTake(); }

@@ -16,6 +16,10 @@ extern "C" {
 // emu_tasks.c
 extern void EMU_Boot(void);
 extern void EMU_TickRT(void);
+
+// emu_rtos.c: the RT thread runs a tick (see there)
+extern void EMU_RTOS_RTTaskBegin(void);
+extern void EMU_RTOS_RTTaskEnd(void);
 extern void EMU_TickPeriod1mS(void);
 extern void EMU_TickLowPrio(void);
 extern void EMU_Tick1mS(void);

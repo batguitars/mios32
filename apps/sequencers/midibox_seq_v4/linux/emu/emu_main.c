@@ -39,6 +39,7 @@
 #include "seq_trg.h"
 #include "seq_record.h"
 #include "seq_cv.h"
+#include "seq_midply.h"
 #include "seq_cc.h"
 #include "seq_midi_port.h"
 #include <pthread.h>
@@ -1194,10 +1195,65 @@ static void stress_check_session(void)
   atomic_store(&stress_ui_done, 1);
 }
 
+// MIDI file played in parallel (looped), so the MIDI task reads from the SD
+// Card (prefetch every 50 mS, with MIDI OUT taken) while pattern changes
+// load from it
+#define STRESS_MIDI_FILE "STRESSMF.MID"
+#define STRESS_MIDI_PORT UART3 // OUT4: not used by the test session
+static int stress_midi_file_ok;
+
+static void put_varlen(FILE *f, u32 v)
+{
+  u8 b[4];
+  int n = 0;
+  do { b[n++] = v & 0x7f; v >>= 7; } while( v && n < 4 );
+  while( n-- )
+    fputc(b[n] | (n ? 0x80 : 0), f);
+}
+
+// format 0, 384 ppqn, 4000 notes (48 ticks on, 48 off)
+static int stress_write_midi_file(const char *sd_dir)
+{
+  char path[PATH_MAX];
+  snprintf(path, sizeof(path), "%s/%s", sd_dir, STRESS_MIDI_FILE);
+  FILE *f = fopen(path, "wb");
+  if( !f )
+    return 0;
+  static const u8 header[] = { 'M','T','h','d', 0,0,0,6, 0,0, 0,1, 0x01,0x80 };
+  fwrite(header, 1, sizeof(header), f);
+  fwrite("MTrk\0\0\0\0", 1, 8, f);
+  long start = ftell(f);
+  for(int i=0; i<4000; ++i) {
+    u8 note = 36 + (i % 48);
+    put_varlen(f, i ? 48 : 0); fputc(0x90, f); fputc(note, f); fputc(100, f);
+    put_varlen(f, 48);         fputc(0x80, f); fputc(note, f); fputc(0, f);
+  }
+  put_varlen(f, 0); fputc(0xff, f); fputc(0x2f, f); fputc(0x00, f); // end of track
+  long len = ftell(f) - start;
+  fseek(f, start - 4, SEEK_SET);
+  u8 l[4] = { len >> 24, len >> 16, len >> 8, len };
+  fwrite(l, 1, 4, f);
+  return fclose(f) == 0;
+}
+
 static void stress_setup(void)
 {
   seq_core_options.PATTERN_MIXER_MAP_COUPLING = 1;
   seq_pattern_log_load_time = 1;
+  if( stress_midi_file_ok ) {
+    stress_midi_file_ok = SEQ_MIDPLY_ReadFile("/" STRESS_MIDI_FILE) >= 0;
+    SEQ_MIDPLY_ModeSet(SEQ_MIDPLY_MODE_Parallel);
+    SEQ_MIDPLY_PortSet(STRESS_MIDI_PORT);
+    SEQ_MIDPLY_LoopModeSet(1);
+    SEQ_MIDPLY_RunModeSet(1, 0);
+  }
+  atomic_store(&stress_ui_done, 1);
+}
+
+static void stress_stop_midi_file(void)
+{
+  SEQ_MIDPLY_RunModeSet(0, 0);
+  SEQ_MIDPLY_DisableFile();
   atomic_store(&stress_ui_done, 1);
 }
 
@@ -1213,7 +1269,7 @@ static int stress_ui_call(void (*fn)(void))
   return atomic_load(&stress_ui_done);
 }
 
-static int stress_test(double seconds)
+static int stress_test(double seconds, const char *sd_dir)
 {
   struct timespec t0, now, d = { 0, 10*1000*1000 };
 
@@ -1231,6 +1287,7 @@ static int stress_test(double seconds)
       nanosleep(&d, NULL);
   }
   int status = 0;
+  stress_midi_file_ok = sd_dir && stress_write_midi_file(sd_dir); // (read by stress_setup())
   if( !atomic_load(&stress_session_loaded) ) {
     printf("FAIL: no session loaded (run \"make check\" first)\n");
     status = 1;
@@ -1256,10 +1313,23 @@ static int stress_test(double seconds)
     atomic_store(&stress_done, 1);
     pthread_join(wd, NULL);
     EMU_MIDI_TerminalInput("stop");
+    u32 mf_note_ons = EMU_MIDI_TxNoteOnsGet(STRESS_MIDI_PORT);
+    stress_ui_call(stress_stop_midi_file);
+    if( !stress_midi_file_ok || !mf_note_ons ) {
+      printf("FAIL: MIDI file %s not played in parallel (%u note-ons on OUT4)\n", STRESS_MIDI_FILE, (unsigned)mf_note_ons);
+      status = 1;
+    } else
+      printf("ok  : MIDI file played in parallel: %u note-ons on OUT4\n", (unsigned)mf_note_ons);
 
     printf("ok  : %u pattern change requests in %.0f s while playing, no deadlock (tick %u)\n",
            (unsigned)atomic_load(&stress_changes), seconds, (unsigned)SEQ_BPM_TickGet());
-    printf("STRESS TEST PASSED\n");
+    if( !status )
+      printf("STRESS TEST PASSED\n");
+  }
+  if( sd_dir ) {
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", sd_dir, STRESS_MIDI_FILE);
+    unlink(path);
   }
 
   EMU_TIMER_Stop();
@@ -1457,7 +1527,7 @@ int main(int argc, char *argv[])
     EMU_MIDI_Init(midi_name); // continues without MIDI on errors
 
   if( stress ) {
-    status = stress_test(run_for_s > 0 ? run_for_s : 10);
+    status = stress_test(run_for_s > 0 ? run_for_s : 10, sd_dir);
     EMU_MIDI_Exit();
     return status;
   }
