@@ -6,7 +6,8 @@
  * pin to 0 in mios32_srio_din_buffer[]; the next SRIO scan (RT thread)
  * picks it up, and MIOS32_DIN_Handler() calls APP_DIN_NotifyToggle().
  * The pin numbers come from the firmware's seq_hwcfg_button table, so a
- * MBSEQ_HW.V4 file which moves buttons is followed automatically.
+ * MBSEQ_HW.V4 file which moves buttons is followed automatically. Pins
+ * 256.. are buttons of a BLM8X8 matrix (emu_matrix.c).
  *
  * Encoders are not emulated at the pin level (DETENTED2 decoding would add
  * nothing). Increments are accumulated here and handed to
@@ -34,6 +35,8 @@ static atomic_int enc_acc[NUM_ENCODERS];
 // pressed: 1 = pressed (pin -> 0), 0 = released (pin -> 1)
 s32 EMU_INPUT_ButtonSet(u32 pin, int pressed)
 {
+  if( pin >= 256 )
+    return EMU_MATRIX_Blm8x8ButtonSet(pin, pressed);
   if( pin >= 8*MIOS32_SRIO_NUM_SR || pin >= 8*MIOS32_SRIO_ScanNumGet() )
     return -1; // not connected to the emulated chain
 
@@ -49,6 +52,8 @@ s32 EMU_INPUT_ButtonSet(u32 pin, int pressed)
 // returns 1 if the button pin can be used (inside the scanned SR chain)
 s32 EMU_INPUT_ButtonAvailable(u32 pin)
 {
+  if( pin >= 256 )
+    return EMU_MATRIX_Blm8x8ButtonAvailable(pin);
   return pin < 8*MIOS32_SRIO_NUM_SR && pin < 8*MIOS32_SRIO_ScanNumGet();
 }
 

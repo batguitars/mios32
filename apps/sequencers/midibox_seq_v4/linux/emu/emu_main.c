@@ -35,6 +35,8 @@
 #include "seq_core.h"
 #include "seq_ui_pages.h"
 #include "seq_pattern.h"
+#include "seq_blm8x8.h"
+#include "seq_trg.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -75,6 +77,12 @@ static int lcd_blank(void)
   return 1;
 }
 
+// LED state as the hardware shows it: DOUT pin, or BLM8X8 matrix for pins 256..
+static int led_pin_get(u16 pin)
+{
+  return (pin >= 256) ? EMU_MATRIX_Blm8x8LedGet(pin) : MIOS32_DOUT_PinGet(pin);
+}
+
 // presses a button of the control surface for 50 mS, like the panel does
 static void click_button(u16 din_pin)
 {
@@ -92,7 +100,7 @@ static int selftest_input(void)
   click_button(seq_hwcfg_button.mute);
   run_ms(100);
   int page_ok = (ui_page == SEQ_UI_PAGE_MUTE);
-  int led_ok = MIOS32_DOUT_PinGet(seq_hwcfg_led.mute) == 1;
+  int led_ok = led_pin_get(seq_hwcfg_led.mute) == 1;
   printf("%s: MUTE button -> mute page (%s), MUTE LED (%s)\n", (page_ok && led_ok) ? "ok  " : "FAIL",
          page_ok ? "yes" : "no", led_ok ? "on" : "off");
   failed |= !(page_ok && led_ok);
@@ -141,6 +149,54 @@ static u16 blm_green_row(int row)
   return v;
 }
 
+// BLM8X8 front panel matrices (MBSEQ_HW.V4 with BLM8X8_ENABLED): each of
+// the 64 positions of a wired matrix is pressed alone; the firmware's driver
+// must see exactly this button. Like the 16x4 BLM, a wrong scan timing would
+// shift presses by one row. Runs last: the presses also reach the UI.
+static int selftest_blm8x8(void)
+{
+  int failed = 0;
+
+  if( !seq_hwcfg_blm8x8.enabled )
+    return 0;
+
+  for(int blm=0; blm<SEQ_BLM8X8_NUM; ++blm) {
+    if( !EMU_MATRIX_Blm8x8ButtonAvailable(256 + 64*blm) )
+      continue;
+
+    int wrong = 0, first_wrong = -1, wrong_seen = -1, num_tested = 0;
+    for(int pos=0; pos<64; ++pos) {
+      if( !EMU_MATRIX_Blm8x8ButtonAvailable(256 + 64*blm + pos) )
+        continue; // e.g. D4..D7 of the third matrix with BLM8X8_DOUT_GP_MAPPING 3
+      ++num_tested;
+      EMU_INPUT_ButtonSet(256 + 64*blm + pos, 1);
+      run_ms(40); // 8 rows + debouncing
+      int seen = -1, num_seen = 0;
+      for(int i=0; i<64; ++i)
+        if( EMU_MATRIX_Blm8x8ButtonAvailable(256 + 64*blm + i) && SEQ_BLM8X8_ButtonGet(blm, i) == 0 ) {
+          seen = i;
+          ++num_seen;
+        }
+      EMU_INPUT_ButtonSet(256 + 64*blm + pos, 0);
+      run_ms(40);
+      if( num_seen != 1 || seen != pos ) {
+        if( !wrong++ ) {
+          first_wrong = pos;
+          wrong_seen = (num_seen == 1) ? seen : -num_seen;
+        }
+      }
+    }
+
+    printf("%s: BLM8X8 %c: %d of %d buttons seen at their own position", wrong ? "FAIL" : "ok  ", 'A' + blm, num_tested - wrong, num_tested);
+    if( wrong )
+      printf(" (first wrong: M%d%c %d -> %d)", first_wrong/8 + 1, 'A' + blm, first_wrong % 8, wrong_seen);
+    printf("\n");
+    failed |= wrong != 0;
+  }
+
+  return failed;
+}
+
 // virtual BLM + TPD at the shift register level (--blm/--tpd)
 static int selftest_matrix(int blm, int tpd)
 {
@@ -151,9 +207,13 @@ static int selftest_matrix(int blm, int tpd)
   if( blm ) {
     // the green LEDs of row 1 show the gates of track 1 (GP LEDs show the same)
     u16 gp_leds = 0;
-    for(int i=0; i<16; ++i)
-      if( (MIOS32_DOUT_SRGet(seq_hwcfg_led.gp_dout_l_sr - 1 + (i >= 8)) >> (i & 7)) & 1 )
+    for(int i=0; i<16; ++i) {
+      int g, r;
+      if( EMU_MATRIX_GPLedGet(i, &g, &r) < 0 ) // GP LEDs on DOUT SRs, not on a BLM8X8
+        g = (MIOS32_DOUT_SRGet(seq_hwcfg_led.gp_dout_l_sr - 1 + (i >= 8)) >> (i & 7)) & 1;
+      if( g )
         gp_leds |= 1 << i;
+    }
     u16 row0 = blm_green_row(0);
     int ok = EMU_MATRIX_BLMActive() && row0 != 0 && row0 == gp_leds;
     printf("%s: BLM row 1 LEDs %04x, GP LEDs %04x\n", ok ? "ok  " : "FAIL", row0, gp_leds);
@@ -379,10 +439,18 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
       EMU_MIDI_TerminalInput("stop");
       run_ms(100);
       EMU_MIDI_TxStatsGet(&note_on1, &clock1);
-      printf("%s: played 2s at %d BPM: %u note-ons, %u MIDI clocks sent\n",
-             (note_on1 > note_on0 && clock1 > clock0) ? "ok  " : "FAIL",
-             (int)SEQ_BPM_Get(), (unsigned)(note_on1 - note_on0), (unsigned)(clock1 - clock0));
-      if( !(note_on1 > note_on0 && clock1 > clock0) )
+      // a session of a real card may have no notes in the loaded patterns:
+      // then only the clock is checked
+      int gates = 0;
+      for(int track=0; track<SEQ_CORE_NUM_TRACKS && !gates; ++track)
+        for(int step=0; step<SEQ_TRG_NumStepsGet(track) && !gates; ++step)
+          gates = SEQ_TRG_GateGet(track, step, 0) > 0;
+      int play_ok = (!gates || note_on1 > note_on0) && clock1 > clock0;
+      printf("%s: played 2s at %d BPM: %u note-ons, %u MIDI clocks sent%s\n",
+             play_ok ? "ok  " : "FAIL",
+             (int)SEQ_BPM_Get(), (unsigned)(note_on1 - note_on0), (unsigned)(clock1 - clock0),
+             gates ? "" : " (no gates in the patterns: note-ons not checked)");
+      if( !play_ok )
         failed = 1;
 
       failed |= selftest_input();
@@ -390,6 +458,7 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
         failed |= selftest_matrix(blm, tpd);
       if( bpm )
         failed |= selftest_bpm_display();
+      failed |= selftest_blm8x8();
     }
   }
 
@@ -521,8 +590,8 @@ static int panel_test_step(double t)
     break;
   case 2:
     if( t < 4.5 ) return 1;
-    if( ui_page != SEQ_UI_PAGE_MUTE || MIOS32_DOUT_PinGet(seq_hwcfg_led.mute) != 1 ) {
-      printf("FAIL: click on MUTE: page %d, LED %d\n", (int)ui_page, (int)MIOS32_DOUT_PinGet(seq_hwcfg_led.mute));
+    if( ui_page != SEQ_UI_PAGE_MUTE || led_pin_get(seq_hwcfg_led.mute) != 1 ) {
+      printf("FAIL: click on MUTE: page %d, LED %d\n", (int)ui_page, led_pin_get(seq_hwcfg_led.mute));
       return -1;
     }
     printf("ok  : click on MUTE -> mute page, MUTE LED on\n");

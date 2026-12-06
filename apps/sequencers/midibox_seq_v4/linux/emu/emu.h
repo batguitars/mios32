@@ -57,7 +57,7 @@ extern s32  EMU_INPUT_ButtonAvailable(u32 pin);
 extern s32  EMU_INPUT_EncoderAdd(u32 encoder, s32 incrementer);
 extern void EMU_INPUT_RTHook(void);
 
-// emu_matrix.c (virtual 16x4 BLM and TPD)
+// emu_matrix.c (virtual 16x4 BLM, TPD, BPM display, BLM8X8 front panel matrices)
 extern void EMU_MATRIX_ForceBLM(int enable);
 extern void EMU_MATRIX_ForceTPD(int enable);
 extern void EMU_MATRIX_ForceBPM(int enable);
@@ -75,6 +75,10 @@ extern int  EMU_MATRIX_TPDActive(void);
 extern void EMU_MATRIX_BLMButtonSet(int row, int col, int pressed);
 extern int  EMU_MATRIX_BLMLedGet(int row, int col);
 extern int  EMU_MATRIX_TPDLedGet(int row, int col);
+extern int  EMU_MATRIX_Blm8x8ButtonAvailable(u32 pin);
+extern s32  EMU_MATRIX_Blm8x8ButtonSet(u32 pin, int pressed);
+extern int  EMU_MATRIX_Blm8x8LedGet(u32 pin);
+extern int  EMU_MATRIX_GPLedGet(int gp, int *colour1, int *colour2);
 
 // emu_panel.c (SDL2 front panel)
 extern s32  EMU_PANEL_Init(int scale);

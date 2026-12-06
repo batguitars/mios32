@@ -23,6 +23,16 @@
  *    once the hardware config has been read, overriding BLM_* / TPD_* /
  *    BPM_DIGITS_* of the file
  *
+ * BLM8X8 button/LED matrices of the front panel (Wilba, MIDIphy; up to 3,
+ * SEQ_BLM8X8_NUM): the firmware selects one of 8 rows per scan with the
+ * row select DOUT SR (SEQ_BLM8X8_PrepareRow()), drives the LEDs of that
+ * row with the LED DOUT SR and reads its buttons with the DIN SR
+ * (SEQ_BLM8X8_GetRow(), again one scan later). Buttons and LEDs on the
+ * matrix are pins 256.. (256 + 64*matrix + 8*row + column, "M<row+1>[A-C]
+ * <column>" in MBSEQ_HW.V4); the panel uses them via emu_input.c and
+ * EMU_MATRIX_Blm8x8LedGet(). The inversion masks of the configuration are
+ * undone, so the emulated matrix fits any configuration.
+ *
  * The tempo encoder (encoder 17 of the firmware) is not wired to pins: like
  * the other encoders its increments are injected (emu_input.c). It is shown
  * with --bpm, or if MBSEQ_HW.V4 defines ENC_BPM.
@@ -41,6 +51,7 @@
 
 #include "seq_hwcfg.h"
 #include "seq_file_hw.h"
+#include "seq_blm8x8.h"
 
 #include "emu.h"
 
@@ -76,6 +87,10 @@ static u8 latched_num_sr;
 static atomic_ushort blm_buttons[4];          // pressed = 1 (written by the panel)
 static atomic_ushort blm_led[2][4];           // [green/red][row], latched while the row is selected
 static atomic_int blm_active;
+
+// BLM8X8: 8 rows x 8 columns per matrix
+static atomic_uchar m8_buttons[SEQ_BLM8X8_NUM][8]; // pressed = 1 (written by the panel)
+static atomic_uchar m8_led[SEQ_BLM8X8_NUM][8];     // latched while the row is selected
 
 // TPD: 8 rows x 16 columns
 static atomic_ushort tpd_led[2][8];           // [green/red][row]
@@ -181,10 +196,75 @@ void EMU_MATRIX_RTHook(void)
 // SRIO scan (emu_srio.c, RT thread, IRQ lock taken)
 /////////////////////////////////////////////////////////////////////////////
 
+// row selected by the row select SR of a BLM8X8 (0..7), -1 if none or more than one
+static int m8_selected_row(const seq_blm8x8_config_t *config)
+{
+  int v = dout_sr(config->rowsel_dout_sr);
+  if( v < 0 )
+    return -1;
+  u8 sel = (u8)v ^ config->rowsel_inv_mask; // active low after undoing the inversion
+  int row = -1;
+  for(int r=0; r<8; ++r)
+    if( !(sel & (1 << r)) ) {
+      if( row >= 0 )
+        return -1;
+      row = r;
+    }
+  return row;
+}
+
+// BLM8X8_DOUT_GP_MAPPING 3 (Antilog/MIDIphy): only D0..D3 of the DIN SR of
+// the third matrix belong to it (SEQ_BLM8X8_GetRow()), D4..D7 are normal DINs
+static u8 m8_din_mask(int blm)
+{
+  return (blm == 2 && seq_hwcfg_blm8x8.dout_gp_mapping == 3) ? 0x0f : 0xff;
+}
+
+// BLM8X8 buttons: pressed buttons of the selected row pull the DIN pins to 0
+static void m8_scan_begin(void)
+{
+  if( !seq_hwcfg_blm8x8.enabled )
+    return;
+
+  for(int blm=0; blm<SEQ_BLM8X8_NUM; ++blm) {
+    seq_blm8x8_config_t config = SEQ_BLM8X8_ConfigGet(blm);
+    if( !config.button_din_sr || config.button_din_sr > MIOS32_SRIO_NUM_SR )
+      continue;
+    int row = m8_selected_row(&config);
+    u8 pressed = (row >= 0) ? atomic_load(&m8_buttons[blm][row]) : 0;
+    u8 mask = m8_din_mask(blm);
+    volatile u8 *din = &mios32_srio_din_buffer[config.button_din_sr-1];
+    if( mask == 0xff ) {
+      *din = ~pressed;
+    } else { // other pins of the SR may be set by the panel thread at the same time
+      u8 v = ~pressed & mask;
+      __atomic_fetch_or(din, v, __ATOMIC_RELAXED);
+      __atomic_fetch_and(din, (u8)(~mask | v), __ATOMIC_RELAXED);
+    }
+  }
+}
+
+// BLM8X8 LEDs: anodes of the selected row
+static void m8_scan_end(void)
+{
+  if( !seq_hwcfg_blm8x8.enabled )
+    return;
+
+  for(int blm=0; blm<SEQ_BLM8X8_NUM; ++blm) {
+    seq_blm8x8_config_t config = SEQ_BLM8X8_ConfigGet(blm);
+    int row = m8_selected_row(&config);
+    int leds = dout_sr(config.led_dout_sr);
+    if( row >= 0 && leds >= 0 )
+      atomic_store(&m8_led[blm][row], (u8)leds ^ config.col_inv_mask);
+  }
+}
+
 // before the DIN values are taken over: drive the BLM button matrix with
 // the cathode selection which is still latched from the previous scan
 void EMU_MATRIX_ScanBegin(void)
 {
+  m8_scan_begin();
+
   if( !seq_hwcfg_blm.enabled )
     return;
 
@@ -219,6 +299,8 @@ void EMU_MATRIX_ScanEnd(void)
   latched_num_sr = MIOS32_SRIO_ScanNumGet();
   for(int sr=0; sr<latched_num_sr; ++sr)
     latched_dout[sr] = mios32_dout_reverse_tab[mios32_srio_dout[0][latched_num_sr - sr - 1]];
+
+  m8_scan_end();
 
   // BLM: LED rows D0..D3 of the cathode SR, active low; anodes active high
   atomic_store(&blm_active, seq_hwcfg_blm.enabled);
@@ -330,4 +412,79 @@ int EMU_MATRIX_TPDLedGet(int row, int col)
   if( row < 0 || row >= 8 || col < 0 || col >= 16 )
     return 0;
   return ((atomic_load(&tpd_led[0][row]) >> col) & 1) | (((atomic_load(&tpd_led[1][row]) >> col) & 1) << 1);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// BLM8X8 access for the panel (via emu_input.c) and the self-test (any thread)
+/////////////////////////////////////////////////////////////////////////////
+
+// matrix pin (256..) -> matrix, row, column; -1 if not a matrix pin
+static int m8_pin(u32 pin, int *blm, int *row, int *col)
+{
+  if( pin < 256 || pin >= 256 + 64*SEQ_BLM8X8_NUM )
+    return -1;
+  pin -= 256;
+  *blm = pin / 64;
+  *row = (pin % 64) / 8;
+  *col = pin % 8;
+  return 0;
+}
+
+// is the matrix of this button pin wired (row select + DIN inside the scanned chain)?
+int EMU_MATRIX_Blm8x8ButtonAvailable(u32 pin)
+{
+  int blm, row, col;
+  if( m8_pin(pin, &blm, &row, &col) < 0 || !seq_hwcfg_blm8x8.enabled )
+    return 0;
+  if( !(m8_din_mask(blm) & (1 << col)) )
+    return 0; // not a matrix input
+  seq_blm8x8_config_t config = SEQ_BLM8X8_ConfigGet(blm);
+  u8 num_sr = MIOS32_SRIO_ScanNumGet();
+  return config.rowsel_dout_sr && config.rowsel_dout_sr <= num_sr &&
+         config.button_din_sr && config.button_din_sr <= num_sr;
+}
+
+s32 EMU_MATRIX_Blm8x8ButtonSet(u32 pin, int pressed)
+{
+  int blm, row, col;
+  if( m8_pin(pin, &blm, &row, &col) < 0 || !EMU_MATRIX_Blm8x8ButtonAvailable(pin) )
+    return -1;
+  if( pressed )
+    atomic_fetch_or(&m8_buttons[blm][row], (u8)(1 << col));
+  else
+    atomic_fetch_and(&m8_buttons[blm][row], (u8)~(1 << col));
+  return 0;
+}
+
+// -1: no LED (matrix not wired), 0: off, 1: on
+int EMU_MATRIX_Blm8x8LedGet(u32 pin)
+{
+  int blm, row, col;
+  if( m8_pin(pin, &blm, &row, &col) < 0 || !seq_hwcfg_blm8x8.enabled )
+    return -1;
+  seq_blm8x8_config_t config = SEQ_BLM8X8_ConfigGet(blm);
+  u8 num_sr = MIOS32_SRIO_ScanNumGet();
+  if( !config.rowsel_dout_sr || config.rowsel_dout_sr > num_sr ||
+      !config.led_dout_sr || config.led_dout_sr > num_sr )
+    return -1;
+  return (atomic_load(&m8_led[blm][row]) >> col) & 1;
+}
+
+// GP LEDs on the first matrix (BLM8X8_DOUT_GP_MAPPING 1, Wilba's front panel,
+// see SEQ_UI_LED_Handler_Periodic()): returns -1 if the GP LEDs aren't
+// on a matrix, otherwise 1st colour (green) in *colour1, 2nd (red) in *colour2
+int EMU_MATRIX_GPLedGet(int gp, int *colour1, int *colour2)
+{
+  static const u8 gp_row[8] = { 4, 5, 6, 7, 3, 2, 1, 0 }; // GP pair -> row
+  if( gp < 0 || gp >= 16 || !seq_hwcfg_blm8x8.enabled || seq_hwcfg_blm8x8.dout_gp_mapping != 1 )
+    return -1;
+  int led1 = 256 + 8*gp_row[gp/2] + ((gp & 1) ? 5 : 7);
+  int v1 = EMU_MATRIX_Blm8x8LedGet(led1);
+  int v2 = EMU_MATRIX_Blm8x8LedGet(led1 - 1);
+  if( v1 < 0 || v2 < 0 )
+    return -1;
+  *colour1 = v1;
+  *colour2 = v2;
+  return 0;
 }

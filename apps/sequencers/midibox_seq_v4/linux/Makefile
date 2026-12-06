@@ -165,6 +165,9 @@ check: $(TARGET)
 	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd --blm --tpd --bpm
 	rm -rf $(BUILD)/stress-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/stress-sd
 	./$(TARGET) --stress-test --no-config --sd $(BUILD)/stress-sd --no-midi --quiet --run-for 10
+	rm -rf $(BUILD)/wilba-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/wilba-sd
+	cp ../hwcfg/wilba_tpd/MBSEQ_HW.V4 $(BUILD)/wilba-sd/
+	./$(TARGET) --selftest --no-config --sd $(BUILD)/wilba-sd --blm --tpd --bpm
 
 # front panel: synthetic mouse events in an invisible window, on a copy of
 # the session created by "make check"
@@ -172,6 +175,8 @@ check-gui: check
 	rm -rf $(BUILD)/panel-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/panel-sd
 	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel.bmp < /dev/null
+	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/wilba-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
+	  --screenshot $(BUILD)/panel-wilba.bmp < /dev/null
 
 # installs into ~/.local by default (no root required):
 #   bin/mbseq-emu, share/applications/mbseq-emu.desktop,

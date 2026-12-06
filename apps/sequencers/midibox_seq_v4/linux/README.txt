@@ -13,8 +13,11 @@ Status: Phase 4 (polish)
            MBSEQ terminal on stdin/stdout, SDL2 front panel, 16x4 BLM, TPD,
            tempo encoder with 4 digit BPM display
            options file, make install with menu entry, one emulator per SD dir
-  not:     OSC / Ethernet, CV/gate outputs (settings only),
-           front panels with a BLM8X8 button/LED matrix (Wilba, MIDIphy)
+           BLM8X8 button/LED matrices of front panels like Wilba's or
+           MIDIphy's (MBSEQ_HW.V4 with BLM8X8_ENABLED)
+  not:     OSC / Ethernet, CV/gate outputs (settings only), GP LEDs and
+           extra selection buttons of BLM8X8_DOUT_GP_MAPPING 3 (Antilog,
+           MIDIphy) - their other buttons and LEDs work
 
 Requirements:
   gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
@@ -59,6 +62,10 @@ Run:
            hardware config (incl. MBSEQ_HW.V4); buttons outside the
            scanned SR chain are greyed out. Without a display the
            emulator continues headless.
+           BLM8X8 matrices ("M1".."M8", "M1B".. in MBSEQ_HW.V4) are emulated
+           at the shift register level like the BLM: row select DOUT SR,
+           LED DOUT SR and button DIN SR, inversion masks respected. GP LEDs
+           on the matrix are shown for BLM8X8_DOUT_GP_MAPPING 1 (Wilba).
 
   Keys:    (hold the panel button while pressed; F12 or ? shows this list)
              Space          Play / Stop        Esc     Exit
@@ -108,17 +115,23 @@ Self-tests ("make check"):
   3. same directory again: session must load (64 patterns in bank 1); after
      reading 300 other files a pattern must still load from the bank file
      (the firmware keeps read files open); then play 2 seconds via the
-     terminal: notes and MIDI clocks must be sent
+     terminal: notes (if the patterns have gates) and MIDI clocks must be sent
   4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, each of the
      64 BLM pads toggles its own step (checks the row timing), TPD shows one position LED per track which moves while
      playing, BPM display shows the tempo (also after turning the encoder)
-  5. --stress-test: real threads, sequencer running, 20 pattern changes per
+  5. same session with ../hwcfg/wilba_tpd/MBSEQ_HW.V4 (Wilba front panel,
+     buttons and LEDs on a BLM8X8 matrix): tests 3 and 4, and each of the
+     64 matrix positions pressed alone must reach the firmware's matrix
+     driver as exactly this button (checks the row timing). With a card
+     that enables BLM8X8 matrices, --selftest always runs this check.
+  6. --stress-test: real threads, sequencer running, 20 pattern changes per
      second with mixer map coupling and load time logging (both send MIDI
      from within a critical section); a watchdog fails on a deadlock
-  6. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
+  7. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
      uses keyboard shortcuts (incl. key + mouse on the same button, Shift
-     for FAST) with synthetic SDL events while the real threads run
-  Tests 1-4 run deterministically in one thread (timers advanced by the 1 mS tick).
+     for FAST) with synthetic SDL events while the real threads run; again
+     with the Wilba configuration of test 5
+  Tests 1-5 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:
   desktop/          menu entry and icon for make install

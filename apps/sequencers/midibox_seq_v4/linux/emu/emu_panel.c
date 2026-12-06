@@ -165,6 +165,9 @@ static panel_button_t buttons[] = {
   B("Scrub",  scrub,    &seq_hwcfg_led.scrub,    8, 1),
   B("Metro",  metronome,&seq_hwcfg_led.metronome,9, 1),
   B("Tempo",  tempo_preset,&seq_hwcfg_led.tempo_preset,10, 1),
+  B("Mixer",  mixer,    &seq_hwcfg_led.mixer,   11, 1),
+  B("Bookmk", bookmark, &seq_hwcfg_led.bookmark,12, 1),
+  B("Fast2",  fast2,    &seq_hwcfg_led.fast2,   13, 1),
   B("Up",     up,       &seq_hwcfg_led.up,      14, 1),
   // row 2
   B("Par A",  par_layer[0], &seq_hwcfg_led.par_layer[0], 0, 2),
@@ -340,6 +343,8 @@ static void draw_text_centered(const char *s, int cx, int y, int scale)
 // -1: no LED, 0: off, 1: on
 static int led_get(u16 pin)
 {
+  if( pin >= 256 )
+    return EMU_MATRIX_Blm8x8LedGet(pin); // BLM8X8 matrix
   if( pin >= 8*MIOS32_SRIO_NUM_SR )
     return -1;
   s32 v = MIOS32_DOUT_PinGet(pin);
@@ -620,8 +625,11 @@ static void render_frame(void)
   for(int i=0; i<16; ++i) {
     draw_encoder(&encoders[1+i]);
     // dual colour LED: 1st colour green, 2nd colour red, both = yellow
-    int g = gp_led_get(seq_hwcfg_led.gp_dout_l_sr,  seq_hwcfg_led.gp_dout_r_sr,  i);
-    int r = gp_led_get(seq_hwcfg_led.gp_dout_l2_sr, seq_hwcfg_led.gp_dout_r2_sr, i);
+    int g, r;
+    if( EMU_MATRIX_GPLedGet(i, &g, &r) < 0 ) { // not on a BLM8X8 matrix
+      g = gp_led_get(seq_hwcfg_led.gp_dout_l_sr,  seq_hwcfg_led.gp_dout_r_sr,  i);
+      r = gp_led_get(seq_hwcfg_led.gp_dout_l2_sr, seq_hwcfg_led.gp_dout_r2_sr, i);
+    }
     if( g >= 0 || r >= 0 ) {
       int on = (g > 0) || (r > 0);
       u8 cr = (r > 0) ? 255 : (on ? 0 : 255);
