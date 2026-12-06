@@ -132,10 +132,11 @@ static int handle_alloc(const char *path, int writable, u16 *gen)
     int n = num_handles ? num_handles * 2 : MIN_HANDLES;
     if( n > MAX_HANDLES )
       n = MAX_HANDLES;
-    emu_handle_t *h = realloc(handles, n * sizeof(emu_handle_t));
-    if( h ) {
-      memset(&h[num_handles], 0, (n - num_handles) * sizeof(emu_handle_t));
+    emu_handle_t *h = realloc(handles, (size_t)n * sizeof(emu_handle_t));
+    if( h )
       handles = h;
+    if( h && n > num_handles ) { // (always: num_handles < MAX_HANDLES)
+      memset(&h[num_handles], 0, (size_t)(n - num_handles) * sizeof(emu_handle_t));
       ix = num_handles;
       num_handles = n;
     }

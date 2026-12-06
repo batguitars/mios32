@@ -1184,6 +1184,35 @@ static void *stress_watchdog(void *arg)
   return NULL;
 }
 
+// executed by the Period1mS task (like the UI): firmware state is only
+// accessed from the firmware's tasks, not from the main thread
+static _Atomic int stress_ui_done; // set when the function has been executed
+static _Atomic int stress_session_loaded;
+static void stress_check_session(void)
+{
+  atomic_store(&stress_session_loaded, SEQ_FILE_B_NumPatterns(0) > 0);
+  atomic_store(&stress_ui_done, 1);
+}
+
+static void stress_setup(void)
+{
+  seq_core_options.PATTERN_MIXER_MAP_COUPLING = 1;
+  seq_pattern_log_load_time = 1;
+  atomic_store(&stress_ui_done, 1);
+}
+
+// executes fn in the Period1mS task and waits until it has been done
+// (max. 10 s); returns 0 on timeout
+static int stress_ui_call(void (*fn)(void))
+{
+  struct timespec d = { 0, 1000*1000 };
+  atomic_store(&stress_ui_done, 0);
+  EMU_TasksCallInUI(fn);
+  for(int i=0; i<10000 && !atomic_load(&stress_ui_done); ++i)
+    nanosleep(&d, NULL);
+  return atomic_load(&stress_ui_done);
+}
+
 static int stress_test(double seconds)
 {
   struct timespec t0, now, d = { 0, 10*1000*1000 };
@@ -1195,15 +1224,20 @@ static int stress_test(double seconds)
   }
 
   // session loaded? (max. 10 s)
-  for(int i=0; i<1000 && !SEQ_FILE_B_NumPatterns(0); ++i)
-    nanosleep(&d, NULL);
+  for(int i=0; i<1000 && !atomic_load(&stress_session_loaded); ++i) {
+    if( !stress_ui_call(stress_check_session) )
+      break; // the Period1mS task doesn't run
+    if( !atomic_load(&stress_session_loaded) )
+      nanosleep(&d, NULL);
+  }
   int status = 0;
-  if( !SEQ_FILE_B_NumPatterns(0) ) {
+  if( !atomic_load(&stress_session_loaded) ) {
     printf("FAIL: no session loaded (run \"make check\" first)\n");
     status = 1;
+  } else if( !stress_ui_call(stress_setup) ) {
+    printf("FAIL: the Period1mS task doesn't run\n");
+    status = 1;
   } else {
-    seq_core_options.PATTERN_MIXER_MAP_COUPLING = 1;
-    seq_pattern_log_load_time = 1;
     EMU_MIDI_TerminalInput("play");
 
     pthread_t wd;
