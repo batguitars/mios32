@@ -288,6 +288,17 @@ static void task_mutex_give(pthread_mutex_t *m, lock_info_t *li, int *depth)
 void TASKS_SDCardSemaphoreTake(void) { TASK_TAKE(sdcard); }
 void TASKS_SDCardSemaphoreGive(void) { TASK_GIVE(sdcard); }
 
+// MUTEX_SDCARD_TRYTAKE(): 1 if taken without waiting, 0 if busy
+int TASKS_SDCardSemaphoreTryTake(void)
+{
+  if( pthread_mutex_trylock(&sdcard_mutex) != 0 )
+    return 0;
+  lock_dbg(&sdcard_mutex, &sdcard_info, __builtin_return_address(0)); // recursive: no wait (for the lock diagnostics)
+  pthread_mutex_unlock(&sdcard_mutex); // drop the count of the trylock
+  ++sdcard_depth;
+  return 1;
+}
+
 void TASKS_MIDIINSemaphoreTake(void) { TASK_TAKE(midiin); }
 void TASKS_MIDIINSemaphoreGive(void) { TASK_GIVE(midiin); }
 

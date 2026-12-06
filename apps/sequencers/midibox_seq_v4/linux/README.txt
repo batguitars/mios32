@@ -1,7 +1,8 @@
 MIDIbox SEQ V4 - Linux emulation
 ================================
 
-Runs the unmodified firmware core (../core) as a Linux program. The MIOS32
+Runs the firmware core (../core) as a Linux program (see "Firmware changes"
+for the few changes, which apply to the hardware build as well). The MIOS32
 hardware layer is replaced by ./emu (based on the MacOS emulation in ../macos).
 It is built as a V4+ (like the STM32F4 firmware), so an SD card of a V4+ keeps
 all its settings when the emulation saves to it: DrumCC, 32 CV channels with
@@ -198,6 +199,20 @@ Files:
   emu/emu_prelude.h force-included: FreeRTOS prototypes, 32bit strtol()
   emu/emu_stubs.c   SYS/STOPWATCH/DELAY, hardware without emulation (SPI, J5,
                     DAC), OSC (Phase 3)
+
+Firmware changes (../core, also built into the hardware firmware):
+  core/seq_midply.c, core/tasks.h:
+           the MIDI file player (MIDI task, MIDI OUT taken) doesn't wait for
+           the SD Card mutex anymore (MUTEX_SDCARD_TRYTAKE): if it is busy,
+           the prefetch is retried with the next tick and a song restart
+           with the next measure. Before, it could deadlock with
+           SEQ_PATTERN_Handler(), which holds the SD Card mutex and sends
+           program changes/mixer maps (MIDI OUT) - on the hardware with exact
+           timing, in the emulation about once per 5 minutes of the stress
+           test. The MacOS/iPad emulations got the same function (unbuilt).
+  core/seq_terminal.c: no memory dumps in the emulation (target addresses)
+  core/seq_file_presets.c: array sizes via sizeof(element) (64bit hosts)
+  core/sources.mk: source list shared by the firmware and emulation builds
 
 Known limitations:
   - The firmware was written for one CPU. Here the tasks run in parallel

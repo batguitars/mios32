@@ -40,12 +40,19 @@ extern "C" {
 #ifdef MIOS32_FAMILY_EMULATION
   extern void TASKS_SDCardSemaphoreTake(void);
   extern void TASKS_SDCardSemaphoreGive(void);
+  extern int TASKS_SDCardSemaphoreTryTake(void);
 # define MUTEX_SDCARD_TAKE { TASKS_SDCardSemaphoreTake(); }
 # define MUTEX_SDCARD_GIVE { TASKS_SDCardSemaphoreGive(); }
+# define MUTEX_SDCARD_TRYTAKE() (TASKS_SDCardSemaphoreTryTake())
 #else
   extern xSemaphoreHandle xSDCardSemaphore;
 # define MUTEX_SDCARD_TAKE { while( xSemaphoreTakeRecursive(xSDCardSemaphore, (portTickType)1) != pdTRUE ); }
 # define MUTEX_SDCARD_GIVE { xSemaphoreGiveRecursive(xSDCardSemaphore); }
+#endif
+// takes the SD Card mutex only if it is available immediately: returns 1 if
+// taken (give it back with MUTEX_SDCARD_GIVE), 0 if not
+#ifndef MIOS32_FAMILY_EMULATION
+# define MUTEX_SDCARD_TRYTAKE() (xSemaphoreTakeRecursive(xSDCardSemaphore, (portTickType)0) == pdTRUE)
 #endif
 
 

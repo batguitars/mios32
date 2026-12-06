@@ -491,7 +491,14 @@ s32 SEQ_MIDPLY_Tick(u32 bpm_tick)
   if( loop_range )
     midi_file_tick %= loop_range;
 
-  if( midi_file_tick >= next_prefetch ) {
+  // Prefetch and song restart read from the SD Card. This runs in the MIDI
+  // task with MIDI OUT taken: waiting for the SD Card here could deadlock
+  // with a task which holds the SD Card and waits for MIDI OUT (e.g.
+  // SEQ_PATTERN_Handler() sends program changes and mixer maps while it
+  // holds the SD Card mutex), and it would stall the sequencer while files
+  // are loaded or saved. So if the SD Card is busy, both are retried later
+  // (the next tick for the prefetch, the next measure for the restart).
+  if( midi_file_tick >= next_prefetch && MUTEX_SDCARD_TRYTAKE() ) {
     // get number of prefetch ticks depending on current BPM
     u32 prefetch_ticks = SEQ_BPM_TicksFor_mS(PREFETCH_TIME_MS);
 
@@ -533,9 +540,10 @@ s32 SEQ_MIDPLY_Tick(u32 bpm_tick)
 #if DEBUG_VERBOSE_LEVEL >= 2
     DEBUG_MSG("[SEQ] Prefetch finished at tick %u\n", SEQ_BPM_TickGet());
 #endif
+    MUTEX_SDCARD_GIVE;
   }
 
-  if( loop_req && ((bpm_tick % (4*ppqn)) == 0) ) {
+  if( loop_req && ((bpm_tick % (4*ppqn)) == 0) && MUTEX_SDCARD_TRYTAKE() ) {
     loop_req = 0;
     if( !loop_range )
       loop_range = midi_file_tick;
@@ -544,6 +552,7 @@ s32 SEQ_MIDPLY_Tick(u32 bpm_tick)
 #if DEBUG_VERBOSE_LEVEL >= 1
     DEBUG_MSG("[SEQ] Song restarted at tick %u, loop range: %u\n", midi_file_tick, loop_range);
 #endif
+    MUTEX_SDCARD_GIVE;
   }
 
 

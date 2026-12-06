@@ -43,6 +43,7 @@ NSRecursiveLock *LCDSemaphore;
 
 void TASKS_SDCardSemaphoreTake(void) { [SDCardSemaphore lock]; }
 void TASKS_SDCardSemaphoreGive(void) { [SDCardSemaphore unlock]; }
+int  TASKS_SDCardSemaphoreTryTake(void) { return [SDCardSemaphore tryLock] ? 1 : 0; }
 
 void TASKS_MIDIINSemaphoreTake(void) { [MIDIINSemaphore lock]; }
 void TASKS_MIDIINSemaphoreGive(void) { [MIDIINSemaphore unlock]; }
