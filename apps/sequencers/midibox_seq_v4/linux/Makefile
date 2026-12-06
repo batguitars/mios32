@@ -178,7 +178,7 @@ check-gui: check
 	rm -rf $(BUILD)/panel-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/panel-sd
 	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel.bmp < /dev/null
-	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/wilba-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
+	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/wilba-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm --cv \
 	  --screenshot $(BUILD)/panel-wilba.bmp < /dev/null
 	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/midiphy-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel-midiphy.bmp < /dev/null

@@ -15,7 +15,7 @@ Status: Phase 4 (polish)
            options file, make install with menu entry, one emulator per SD dir
            BLM8X8 button/LED matrices of front panels like Wilba's or
            MIDIphy's (MBSEQ_HW.V4 with BLM8X8_ENABLED)
-  not:     OSC / Ethernet, CV/gate outputs (settings only)
+  not:     OSC / Ethernet; CV/gate outputs only as a monitor (--cv)
 
 Requirements:
   gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
@@ -32,7 +32,7 @@ Build and test:
 
 Run:
   ./build/mbseq_emu [--sd DIR] [--blm] [--tpd] [--bpm] [--headless] [--scale N]
-                    [--show-unconnected]
+                    [--show-unconnected] [--cv]
                     [--lcd] [--timing] [--quiet] [--no-midi] [--screenshot FILE]
   ./build/mbseq_emu --help
 
@@ -65,6 +65,14 @@ Run:
            connected (e.g. "0 0") are hidden (--show-unconnected: greyed
            out). Without a display the
            emulator continues headless.
+  CV:      --cv adds a CV/gate monitor below the panel: for each channel of
+           the AOUT interface (CV menu / CV_AOUT_Type) the nominal voltage
+           (0..10.67 V, before calibration, which only corrects the DACs),
+           the note (V/Oct) or curve, and the gate. Clock outputs of CLK_SR
+           with their measured rate (pulses per quarter note; the DIN sync
+           clock is clock output 1), and Run (start/stop, with J5_ENABLED).
+           Gate and clock LEDs stay on for at least 50 mS, so a clock faster
+           than that (e.g. 24 ppq) keeps its LED lit.
            BLM8X8 matrices ("M1".."M8", "M1B".. in MBSEQ_HW.V4) are emulated
            at the shift register level like the BLM: row select DOUT SR,
            LED DOUT SR and button DIN SR, inversion masks respected. GP LEDs
@@ -132,6 +140,10 @@ Self-tests ("make check"):
      and loaded again must arrive (read buffer of the SD emulation), the
      original is saved back; then play 2 seconds via the
      terminal: notes (if the patterns have gates) and MIDI clocks must be sent
+     CV monitor: a note sent to a CV port (like a track) must set its CV
+     channel (note 60 = 5.000 V) and gate; with CLK_SR the measured rate
+     of clock output 1 must match its divider, with J5_ENABLED Run must
+     follow play/stop
   4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, each of the
      64 BLM pads toggles its own step (checks the row timing), TPD shows one position LED per track which moves while
      playing, BPM display shows the tempo (also after turning the encoder)

@@ -67,6 +67,7 @@ s32 MIOS32_SRIO_ScanStart(void *_notify_hook)
 
   // the DOUT values of the scan are latched now: virtual BLM/TPD LEDs
   EMU_MATRIX_ScanEnd();
+  EMU_CV_Scan(); // gates and clock outputs for the CV monitor
 
   if( srio_scan_finished_hook != NULL )
     srio_scan_finished_hook();

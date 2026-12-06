@@ -38,6 +38,7 @@
 #include "seq_blm8x8.h"
 #include "seq_trg.h"
 #include "seq_record.h"
+#include "seq_cv.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -176,6 +177,74 @@ static int selftest_selection(void)
   click_button(seq_hwcfg_button.direct_track[0]); // back to track 1
   run_ms(100);
   seq_ui_sel_view = prev_view;
+  return failed;
+}
+
+// CV monitor (emu_cv.c): a note sent to a CV port like a track does
+// (port CV1..4 = 0x80..0x83, MIDI channel 1..8 = CV channel of the port)
+// must set the channel's voltage (V/Oct: note 60 = 5 V) and its gate.
+// With a clock SR the clock outputs must pulse while playing, and with
+// J5 enabled the start/stop output must follow.
+static int selftest_cv(void)
+{
+  int n = EMU_CV_NumChannels();
+  if( n <= 0 ) {
+    printf("skip: CV monitor (no AOUT interface configured)\n");
+    return 0;
+  }
+
+  int failed = 0;
+  int cv = (n > 11) ? 11 : n - 1; // CV12: port CV2, channel 4
+  mios32_midi_port_t port = 0x80 + cv / 8;
+  mios32_midi_chn_t chn = (mios32_midi_chn_t)(cv % 8);
+  int curve = EMU_CV_CurveGet(cv);
+
+  MUTEX_MIDIOUT_TAKE;
+  MIOS32_MIDI_SendNoteOn(port, chn, 60, 100);
+  MUTEX_MIDIOUT_GIVE;
+  run_ms(20);
+  float volt = EMU_CV_VoltageGet(cv);
+  int gate_on = EMU_CV_GateGet(cv);
+  MUTEX_MIDIOUT_TAKE;
+  MIOS32_MIDI_SendNoteOff(port, chn, 60, 0);
+  MUTEX_MIDIOUT_GIVE;
+  run_ms(100); // longer than the display stretch (50 mS)
+  int gate_off = !EMU_CV_GateGet(cv);
+  // V/Oct: exactly 5 V (slew rate off); other curves: just a voltage
+  int volt_ok = (curve & 1) ? (volt > 0.0f) : (volt > 4.999f && volt < 5.001f);
+  int ok = volt_ok && gate_on && gate_off;
+  printf("%s: note 60 on port CV%d channel %d -> CV%d %.3f V (%s), gate on %d, off after note off %d\n",
+         ok ? "ok  " : "FAIL", cv / 8 + 1, cv % 8 + 1, cv + 1, volt, SEQ_CV_CurveNameGet(cv), gate_on, gate_off);
+  failed |= !ok;
+
+  // clock outputs and start/stop while playing: the measured rate of clock
+  // output 1 must match its divider (384 ppqn / divider)
+  if( EMU_CV_ClockGet(0) >= 0 || EMU_CV_ClockGet(8) >= 0 ) {
+    int run = 0;
+    EMU_MIDI_TerminalInput("play");
+    for(int t=0; t<1000; t += 10) {
+      run_ms(10);
+      run |= (EMU_CV_ClockGet(8) == 1);
+    }
+    int rate = EMU_CV_ClockRateGet(0);
+    u16 div = seq_cv_clkout_divider[0];
+    int expected = (div > 0 && div < 0xfff0) ? 384 / div : -1; // else start/stop functions
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    int run_after = EMU_CV_ClockGet(8);
+    int clk_ok = EMU_CV_ClockGet(0) < 0 || expected < 0 || rate == expected;
+    int run_ok = EMU_CV_ClockGet(8) < 0 || (run && run_after == 0);
+    ok = clk_ok && run_ok;
+    char clk_desc[64];
+    if( EMU_CV_ClockGet(0) < 0 )
+      snprintf(clk_desc, sizeof(clk_desc), "not connected");
+    else
+      snprintf(clk_desc, sizeof(clk_desc), "%d ppq (divider %u: %d)", rate, div, expected);
+    printf("%s: playing 1 s: clock output 1 %s, start/stop output %s\n", ok ? "ok  " : "FAIL", clk_desc,
+           EMU_CV_ClockGet(8) < 0 ? "not connected" : run_ok ? "on while playing, off after stop" : "wrong");
+    failed |= !ok;
+  }
+
   return failed;
 }
 
@@ -517,6 +586,7 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
         failed |= selftest_matrix(blm, tpd);
       if( bpm )
         failed |= selftest_bpm_display();
+      failed |= selftest_cv();
       failed |= selftest_selection();
       failed |= selftest_blm8x8();
     }
@@ -552,6 +622,8 @@ static void usage(const char *prog)
           "                    (they override BLM_*/TPD_*/BPM_DIGITS_* of MBSEQ_HW.V4; without these\n"
           "                    options they are shown if MBSEQ_HW.V4 enables them)\n"
           "  --scale N         initial window size factor (default 1; the window is resizable)\n"
+          "  --cv              CV/gate monitor: voltage, note and gate of each CV channel,\n"
+          "                    clock outputs (the AOUT interface has no output here)\n"
           "  --show-unconnected\n"
           "                    show buttons which the hardware config doesn't connect\n"
           "                    greyed out (default: hidden)\n"
@@ -1257,6 +1329,8 @@ int main(int argc, char *argv[])
     } else if( strcmp(argv[i], "--scale") == 0 && i+1 < argc ) {
       scale = atoi(argv[++i]);
       if( scale < 1 ) scale = 1;
+    } else if( strcmp(argv[i], "--cv") == 0 ) {
+      EMU_PANEL_ShowCV(1);
     } else if( strcmp(argv[i], "--show-unconnected") == 0 ) {
       EMU_PANEL_ShowUnconnected(1);
     } else if( strcmp(argv[i], "--screenshot") == 0 && i+1 < argc ) {

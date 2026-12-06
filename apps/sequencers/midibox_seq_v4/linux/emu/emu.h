@@ -84,6 +84,18 @@ extern int  EMU_MATRIX_SelLedGet(int sel, int *colour1, int *colour2);
 // emu_panel.c (SDL2 front panel)
 extern s32  EMU_PANEL_Init(int scale);
 extern void EMU_PANEL_ShowUnconnected(int enable); // greyed out instead of hidden (before Init)
+extern void EMU_PANEL_ShowCV(int enable);          // CV/gate monitor section (before Init)
+
+// CV/gate monitor (emu_cv.c)
+#define EMU_CV_NUM_CLOCKS 9 // 8 clock SR outputs, start/stop
+extern void  EMU_CV_Scan(void);
+extern int   EMU_CV_NumChannels(void);
+extern float EMU_CV_VoltageGet(int cv);
+extern int   EMU_CV_ValueGet(int cv);
+extern int   EMU_CV_CurveGet(int cv);
+extern int   EMU_CV_GateGet(int gate);
+extern int   EMU_CV_ClockGet(int clk);
+extern int   EMU_CV_ClockRateGet(int clk);
 extern s32  EMU_PANEL_Poll(void);              // < 0: window closed
 extern void EMU_PANEL_Render(void);
 extern s32  EMU_PANEL_Screenshot(const char *bmp_path);

@@ -108,7 +108,23 @@ static int extra_row;                 // 1 if shown
 
 static int panel_h;                   // set by EMU_PANEL_Init()
 static int ext_visible;
+static int ext_reserved;              // the window has room for the BLM/TPD section
 #define PANEL_H        panel_h
+
+// CV/gate monitor (--cv) at the bottom: 2 rows of 16 channels, clock outputs
+static int cv_visible;
+#define CV_Y           ((ext_reserved ? (EXT_Y + EXT_H) : PANEL_BASE_H) + 30)
+#define CV_GRID_Y      (CV_Y + 24)
+#define CV_PITCH       ((PANEL_W - 2*MARGIN_X) / 16)
+#define CV_CELL_H      60
+#define CV_CLK_Y       (CV_GRID_Y + 2*CV_CELL_H + 6)
+#define CV_H           (30 + 24 + 2*CV_CELL_H + 6 + 26) // incl. the gap above
+
+// window height for the visible sections
+static int content_h(void)
+{
+  return (ext_reserved ? (EXT_Y + EXT_H) : PANEL_BASE_H) + (cv_visible ? CV_H : 0);
+}
 
 // x centre of column 0..15 (aligned with the GP encoders below the LCDs)
 static int col_x(float col)
@@ -546,6 +562,11 @@ void EMU_PANEL_ShowUnconnected(int enable)
   show_unconnected = enable;
 }
 
+void EMU_PANEL_ShowCV(int enable)
+{
+  cv_visible = enable;
+}
+
 static void draw_button(panel_button_t *b)
 {
   int available = button_available(b);
@@ -686,6 +707,93 @@ static void draw_matrix_section(void)
   }
 }
 
+// CV/gate monitor: nominal voltage of each channel (bar 0..10.67 V), note
+// (V/Oct) or curve, gate LED; clock outputs below
+static void draw_cv_note(char *buf, size_t size, int value)
+{
+  static const char note_tab[12][3] = { "c-", "c#", "d-", "d#", "e-", "f-", "f#", "g-", "g#", "a-", "a#", "b-" };
+  int note = (value + 256) >> 9; // 0..128, like the firmware's SEQ_LCD_PrintNote()
+  if( note > 127 )
+    note = 127;
+  int octave = note / 12;
+  char c0 = note_tab[note % 12][0];
+  if( octave >= 2 )
+    c0 += 'A' - 'a';
+  snprintf(buf, size, "%c%c%c", c0, note_tab[note % 12][1], octave == 0 ? '2' : octave == 1 ? '1' : '0' + (octave - 2));
+}
+
+static void draw_cv_section(void)
+{
+  color(55, 56, 62);
+  fill_rect(MARGIN_X, CV_Y - 16, PANEL_W - 2*MARGIN_X, 2);
+  color(200, 200, 200);
+  draw_text("CV / Gate", MARGIN_X + 6, CV_Y + 4, 1);
+
+  int n = EMU_CV_NumChannels();
+  if( n <= 0 ) {
+    color(150, 150, 150);
+    draw_text("no AOUT interface configured (CV menu, or CV_AOUT_Type in MBSEQ_GC.V4)", MARGIN_X + 6, CV_GRID_Y + 20, 1);
+  }
+
+  for(int i=0; i<n && i<32; ++i) {
+    int x0 = MARGIN_X + (i % 16)*CV_PITCH, y0 = CV_GRID_Y + (i / 16)*CV_CELL_H;
+    char buf[16];
+
+    color(28, 29, 34);
+    fill_rect(x0 + 2, y0, CV_PITCH - 4, CV_CELL_H - 6);
+
+    color(200, 200, 200);
+    snprintf(buf, sizeof(buf), "%d", i + 1);
+    draw_text(buf, x0 + 6, y0 + 4, 1);
+    draw_led(x0 + CV_PITCH - 12, y0 + 8, EMU_CV_GateGet(i), 60, 255, 60);
+
+    // bar
+    int value = EMU_CV_ValueGet(i);
+    float volt = (float)value / 6144.0f;
+    int bar_h = CV_CELL_H - 24, bar_y = y0 + 16;
+    color(12, 12, 14);
+    fill_rect(x0 + 6, bar_y, 8, bar_h);
+    int fill = (int)((float)value * bar_h / 65535.0f + 0.5f);
+    color(255, 150, 40);
+    fill_rect(x0 + 6, bar_y + bar_h - fill, 8, fill);
+
+    // voltage, note or curve
+    color(220, 220, 220);
+    snprintf(buf, sizeof(buf), volt >= 9.995f ? "%.1fV" : "%.2fV", volt);
+    draw_text(buf, x0 + 19, y0 + 18, 1);
+    int curve = EMU_CV_CurveGet(i);
+    color(150, 150, 150);
+    if( curve & 1 )
+      snprintf(buf, sizeof(buf), "Hz/V");
+    else
+      draw_cv_note(buf, sizeof(buf), value);
+    draw_text(buf, x0 + 19, y0 + 30, 1);
+    if( curve & 2 )
+      draw_text("inv", x0 + 19, y0 + 42, 1);
+  }
+
+  // clock outputs (hidden if not connected)
+  static const char *clk_label[EMU_CV_NUM_CLOCKS] = { "1", "2", "3", "4", "5", "6", "7", "8", "Run" };
+  color(200, 200, 200);
+  draw_text("Clock", MARGIN_X + 6, CV_CLK_Y + 4, 1);
+  for(int i=0; i<EMU_CV_NUM_CLOCKS; ++i) {
+    int state = EMU_CV_ClockGet(i);
+    if( state < 0 )
+      continue;
+    int x = MARGIN_X + 60 + i*96;
+    draw_led(x, CV_CLK_Y + 8, state, 255, 200, 40);
+    color(200, 200, 200);
+    draw_text(clk_label[i], x + 9, CV_CLK_Y + 4, 1);
+    int rate = (i < 8) ? EMU_CV_ClockRateGet(i) : 0;
+    if( rate > 0 ) {
+      char buf[16];
+      snprintf(buf, sizeof(buf), "%d ppq", rate);
+      color(150, 150, 150);
+      draw_text(buf, x + 24, CV_CLK_Y + 4, 1);
+    }
+  }
+}
+
 static void render_frame(void)
 {
   color(32, 33, 38);
@@ -747,6 +855,9 @@ static void render_frame(void)
   if( ext_visible )
     draw_matrix_section();
 
+  if( cv_visible )
+    draw_cv_section();
+
   if( help_visible )
     draw_help();
 }
@@ -763,6 +874,12 @@ typedef struct {
   u8 tpd[8*16];
   u8 bpm[5];
   u8 help;
+  u16 cv[32];          // CV monitor: values, curves, gates, clocks
+  u8 cv_curve[32];
+  u32 cv_gates;
+  u16 cv_clocks;
+  u8 cv_clk_rate[8];
+  u8 cv_num;
 } panel_snapshot_t;
 
 static panel_snapshot_t snapshot_prev;
@@ -798,6 +915,20 @@ static void snapshot_take(panel_snapshot_t *snap)
       snap->blm[i] = EMU_MATRIX_BLMLedGet(i/16, i%16) | (blm_cells[i].pressed << 2) | (blm_cells[i].latched << 3);
     for(int i=0; i<8*16; ++i)
       snap->tpd[i] = EMU_MATRIX_TPDLedGet(i/16, i%16);
+  }
+  if( cv_visible ) {
+    snap->cv_num = (u8)EMU_CV_NumChannels();
+    for(int i=0; i<snap->cv_num; ++i) {
+      snap->cv[i] = (u16)EMU_CV_ValueGet(i);
+      snap->cv_curve[i] = (u8)EMU_CV_CurveGet(i);
+      if( EMU_CV_GateGet(i) )
+        snap->cv_gates |= 1u << i;
+    }
+    for(int i=0; i<EMU_CV_NUM_CLOCKS; ++i)
+      if( EMU_CV_ClockGet(i) > 0 )
+        snap->cv_clocks |= 1u << i;
+    for(int i=0; i<8; ++i)
+      snap->cv_clk_rate[i] = (u8)EMU_CV_ClockRateGet(i);
   }
 }
 
@@ -844,7 +975,8 @@ void EMU_PANEL_Render(void)
   int want_ext = EMU_MATRIX_BLMActive() || EMU_MATRIX_TPDActive() ||
                  EMU_MATRIX_BPMDisplayActive() || EMU_MATRIX_BPMEncoderVisible();
   if( want_ext != ext_visible ) {
-    int new_h = (want_ext || EMU_MATRIX_Forced()) ? (EXT_Y + EXT_H) : PANEL_BASE_H;
+    ext_reserved = want_ext || EMU_MATRIX_Forced();
+    int new_h = content_h();
     if( new_h != panel_h ) {
       int w, h;
       SDL_GetWindowSize(window, &w, &h);
@@ -1342,9 +1474,8 @@ s32 EMU_PANEL_Init(int scale)
   layout();
   ext_visible = EMU_MATRIX_BLMActive() || EMU_MATRIX_TPDActive() ||
                 EMU_MATRIX_BPMDisplayActive() || EMU_MATRIX_BPMEncoderVisible();
-  panel_h = PANEL_BASE_H;
-  if( ext_visible || EMU_MATRIX_Forced() || EMU_MATRIX_Configured() )
-    panel_h = EXT_Y + EXT_H;
+  ext_reserved = ext_visible || EMU_MATRIX_Forced() || EMU_MATRIX_Configured();
+  panel_h = content_h();
 
   if( SDL_Init(SDL_INIT_VIDEO) != 0 ) {
     fprintf(stderr, "ERROR: SDL_Init failed: %s\n", SDL_GetError());
