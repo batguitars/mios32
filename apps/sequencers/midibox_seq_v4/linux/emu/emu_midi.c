@@ -57,15 +57,19 @@ static int debug_output_enabled = 1;
 
 // sent MIDI events (all ports), for the selftest
 static atomic_uint tx_note_on_ctr, tx_clock_ctr;
+static atomic_uint tx_port_note_on_ctr[NUM_PORTS]; // per port (index as seq_port[])
 
-static void tx_stats(const u8 *buffer, int len)
+static void tx_stats(int port_ix, const u8 *buffer, int len)
 {
   // running status may be used on UARTs - only status bytes are counted
   for(int i=0; i<len; ++i) {
     if( buffer[i] == 0xf8 )
       ++tx_clock_ctr;
-    else if( (buffer[i] & 0xf0) == 0x90 && i+2 < len && buffer[i+2] )
+    else if( (buffer[i] & 0xf0) == 0x90 && i+2 < len && buffer[i+2] ) {
       ++tx_note_on_ctr;
+      if( port_ix >= 0 && port_ix < NUM_PORTS )
+        ++tx_port_note_on_ctr[port_ix];
+    }
   }
 }
 
@@ -73,6 +77,22 @@ void EMU_MIDI_TxStatsGet(u32 *note_on, u32 *clock)
 {
   *note_on = tx_note_on_ctr;
   *clock = tx_clock_ctr;
+}
+
+// note-ons sent to a MIOS32 port (USB0..3, UART0..3, IIC0..3; DEFAULT is
+// resolved to the default port); 0 for other ports
+u32 EMU_MIDI_TxNoteOnsGet(mios32_midi_port_t port)
+{
+  if( port == DEFAULT )
+    port = MIOS32_MIDI_DefaultPortGet();
+  int ix = -1;
+  if( port >= USB0 && port < USB0 + NUM_USB )
+    ix = port - USB0;
+  else if( port >= UART0 && port < UART0 + NUM_UART )
+    ix = NUM_USB + (port - UART0);
+  else if( port >= IIC0 && port < IIC0 + NUM_IIC )
+    ix = FIRST_IIC + (port - IIC0);
+  return ix < 0 ? 0 : tx_port_note_on_ctr[ix];
 }
 
 
@@ -295,7 +315,7 @@ static void alsa_send_bytes(int port_ix, const u8 *buffer, int len)
 {
   snd_seq_event_t ev;
 
-  tx_stats(buffer, len);
+  tx_stats(port_ix, buffer, len);
   if( !seq )
     return;
 

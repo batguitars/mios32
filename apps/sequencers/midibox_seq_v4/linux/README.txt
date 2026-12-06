@@ -138,8 +138,11 @@ Self-tests ("make check"):
      reading 300 other files a pattern must still load from the bank file
      (the firmware keeps read files open); a change of pattern A2 saved
      and loaded again must arrive (read buffer of the SD emulation), the
-     original is saved back; then play 2 seconds via the
-     terminal: notes (if the patterns have gates) and MIDI clocks must be sent
+     original is saved back, and the session's pattern is loaded into
+     group 1 again; then play 2 seconds via the terminal: MIDI clocks must
+     be sent, and the notes of the first unmuted track with gates in its
+     first 16 steps must come out at the track's port (USB, OUT or IIC;
+     not checked if there is no such track)
      CV monitor: a note sent to a CV port (like a track) must set its CV
      channel (note 60 = 5.000 V) and gate; with CLK_SR the measured rate
      of clock output 1 must match its divider, with J5_ENABLED Run must

@@ -39,6 +39,8 @@
 #include "seq_trg.h"
 #include "seq_record.h"
 #include "seq_cv.h"
+#include "seq_cc.h"
+#include "seq_midi_port.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -557,27 +559,64 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
           unlink(host);
         }
         rmdir(dir);
+
+        // the tests above loaded pattern A2 into group 1: load the session's
+        // pattern again (SEQ_FILE_B_PatternRead() doesn't change
+        // seq_pattern[]), so the session itself is played below
+        seq_pattern_t p = seq_pattern[0];
+        MUTEX_SDCARD_TAKE;
+        s32 rstatus = SEQ_FILE_B_PatternRead(p.bank, p.pattern, 0, 0);
+        MUTEX_SDCARD_GIVE;
+        printf("%s: pattern %c%d of bank %d loaded into group 1 again (status %d)\n",
+               rstatus >= 0 ? "ok  " : "FAIL", 'A' + p.group + (p.lower ? 32 : 0), p.num + 1,
+               p.bank + 1, (int)rstatus);
+        failed |= rstatus < 0;
       }
 
-      // play the default session for 2 seconds via the terminal (like MIOS Studio)
+      // play the session for 2 seconds via the terminal (like MIOS Studio).
+      // The notes of the first unmuted track with gates (in the first 16
+      // steps, which are played in 2 s) must come out at its MIDI port
+      int check_track = -1;
+      mios32_midi_port_t check_port = DEFAULT;
+      for(int track=0; track<SEQ_CORE_NUM_TRACKS && check_track < 0; ++track) {
+        if( seq_core_trk_muted & (1 << track) )
+          continue;
+        mios32_midi_port_t port = (mios32_midi_port_t)SEQ_CC_Get(track, SEQ_CC_MIDI_PORT);
+        if( port == DEFAULT )
+          port = MIOS32_MIDI_DefaultPortGet();
+        if( (port & 0xf0) != USB0 && (port & 0xf0) != UART0 && (port & 0xf0) != IIC0 )
+          continue; // e.g. CV, bus or OSC port: not counted
+        int n = SEQ_TRG_NumStepsGet(track);
+        if( n > 16 )
+          n = 16;
+        for(int step=0; step<n && check_track < 0; ++step)
+          if( SEQ_TRG_GateGet(track, step, 0) > 0 ) {
+            check_track = track;
+            check_port = port;
+          }
+      }
       u32 note_on0, clock0, note_on1, clock1;
+      u32 port_note_on0 = EMU_MIDI_TxNoteOnsGet(check_port);
       EMU_MIDI_TxStatsGet(&note_on0, &clock0);
       EMU_MIDI_TerminalInput("play");
       run_ms(2000);
       EMU_MIDI_TerminalInput("stop");
       run_ms(100);
       EMU_MIDI_TxStatsGet(&note_on1, &clock1);
+      u32 port_note_ons = EMU_MIDI_TxNoteOnsGet(check_port) - port_note_on0;
       // a session of a real card may have no notes in the loaded patterns:
       // then only the clock is checked
-      int gates = 0;
-      for(int track=0; track<SEQ_CORE_NUM_TRACKS && !gates; ++track)
-        for(int step=0; step<SEQ_TRG_NumStepsGet(track) && !gates; ++step)
-          gates = SEQ_TRG_GateGet(track, step, 0) > 0;
-      int play_ok = (!gates || note_on1 > note_on0) && clock1 > clock0;
-      printf("%s: played 2s at %d BPM: %u note-ons, %u MIDI clocks sent%s\n",
+      int play_ok = (check_track < 0 || port_note_ons > 0) && clock1 > clock0;
+      printf("%s: played 2s at %d BPM: %u note-ons, %u MIDI clocks sent\n",
              play_ok ? "ok  " : "FAIL",
-             (int)SEQ_BPM_Get(), (unsigned)(note_on1 - note_on0), (unsigned)(clock1 - clock0),
-             gates ? "" : " (no gates in the patterns: note-ons not checked)");
+             (int)SEQ_BPM_Get(), (unsigned)(note_on1 - note_on0), (unsigned)(clock1 - clock0));
+      if( check_track >= 0 ) {
+        char port_name[5];
+        SEQ_MIDI_PORT_OutPortToName(check_port, port_name);
+        printf("%s: track G%dT%d -> port %s: %u note-ons\n", port_note_ons ? "ok  " : "FAIL",
+               1 + check_track / 4, 1 + check_track % 4, port_name, (unsigned)port_note_ons);
+      } else
+        printf("      (no unmuted track with gates on a MIDI port: note-ons not checked)\n");
       if( !play_ok )
         failed = 1;
 

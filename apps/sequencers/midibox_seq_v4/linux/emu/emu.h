@@ -33,6 +33,7 @@ extern u32  EMU_MIDI_TxDroppedGet(void);
 extern void EMU_MIDI_DebugOutputEnable(int enable);
 extern void EMU_MIDI_TerminalInput(const char *line);
 extern void EMU_MIDI_TxStatsGet(u32 *note_on, u32 *clock);
+extern u32 EMU_MIDI_TxNoteOnsGet(mios32_midi_port_t port);
 
 // emu_timer.c
 extern void EMU_TIMER_ManualModeSet(int enable);
