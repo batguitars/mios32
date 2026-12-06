@@ -82,6 +82,7 @@ extern int  EMU_MATRIX_GPLedGet(int gp, int *colour1, int *colour2);
 
 // emu_panel.c (SDL2 front panel)
 extern s32  EMU_PANEL_Init(int scale);
+extern void EMU_PANEL_ShowUnconnected(int enable); // greyed out instead of hidden (before Init)
 extern s32  EMU_PANEL_Poll(void);              // < 0: window closed
 extern void EMU_PANEL_Render(void);
 extern s32  EMU_PANEL_Screenshot(const char *bmp_path);

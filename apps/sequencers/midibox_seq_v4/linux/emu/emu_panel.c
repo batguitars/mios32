@@ -7,8 +7,10 @@
  *
  * Buttons and LEDs are looked up at runtime in the firmware's hardware
  * configuration (seq_hwcfg_button / seq_hwcfg_led, set up by seq_hwcfg.c
- * and optionally changed by MBSEQ_HW.V4). A button whose DIN pin is not
- * inside the scanned SR chain is drawn greyed out and does nothing.
+ * and optionally changed by MBSEQ_HW.V4). A button which isn't connected
+ * (DIN pin not inside the scanned SR chain, or no wired BLM8X8 matrix) is
+ * hidden (EMU_PANEL_ShowUnconnected(1), --show-unconnected: greyed out
+ * instead); its LED is still shown if the LED is connected.
  *
  * Below the panel, the virtual 16x4 BLM, the TPD and (right of the TPD) the
  * tempo encoder with the 4 digit BPM display are shown when they are
@@ -193,6 +195,7 @@ static panel_button_t blm_cells[4*16];
 static panel_encoder_t encoders[18];
 
 static int help_visible;              // keyboard help overlay (F12)
+static int show_unconnected;          // greyed out instead of hidden (--show-unconnected)
 static void draw_help(void);
 
 static SDL_Window *window;
@@ -476,10 +479,24 @@ static void draw_led(int cx, int cy, int state, u8 r, u8 g, u8 b)
   fill_circle(cx, cy, 4);
 }
 
+void EMU_PANEL_ShowUnconnected(int enable)
+{
+  show_unconnected = enable;
+}
+
 static void draw_button(panel_button_t *b)
 {
   int available = button_available(b);
   int down = b->pressed || b->latched;
+
+  // LED above the button (also if only the LED is wired)
+  if( b->led )
+    draw_led(b->rect.x + b->rect.w/2, b->rect.y - 9, led_get(*b->led), 255, 60, 40);
+
+  // unconnected buttons are hidden, like on a front panel without them
+  // (or greyed out with --show-unconnected)
+  if( !available && !show_unconnected )
+    return;
 
   if( !available )
     color(45, 45, 48);
@@ -499,10 +516,6 @@ static void draw_button(panel_button_t *b)
   else
     color(90, 90, 90);
   draw_text_centered(b->label, b->rect.x + b->rect.w/2, b->rect.y + (b->rect.h - 8)/2, 1);
-
-  // LED above the button
-  if( b->led )
-    draw_led(b->rect.x + b->rect.w/2, b->rect.y - 9, led_get(*b->led), 255, 60, 40);
 }
 
 static void draw_encoder(panel_encoder_t *e)

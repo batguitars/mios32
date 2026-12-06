@@ -34,6 +34,7 @@ Build and test:
 
 Run:
   ./build/mbseq_emu [--sd DIR] [--blm] [--tpd] [--bpm] [--headless] [--scale N]
+                    [--show-unconnected]
                     [--lcd] [--timing] [--quiet] [--no-midi] [--screenshot FILE]
   ./build/mbseq_emu --help
 
@@ -59,8 +60,9 @@ Run:
   Panel:   left click = press while held, right click = latch/unlatch
            (e.g. hold SELECT while clicking GP buttons), mouse wheel or
            drag = turn an encoder. Buttons and LEDs follow the firmware's
-           hardware config (incl. MBSEQ_HW.V4); buttons outside the
-           scanned SR chain are greyed out. Without a display the
+           hardware config (incl. MBSEQ_HW.V4); buttons which aren't
+           connected (e.g. "0 0") are hidden (--show-unconnected: greyed
+           out). Without a display the
            emulator continues headless.
            BLM8X8 matrices ("M1".."M8", "M1B".. in MBSEQ_HW.V4) are emulated
            at the shift register level like the BLM: row select DOUT SR,

@@ -492,6 +492,9 @@ static void usage(const char *prog)
           "                    (they override BLM_*/TPD_*/BPM_DIGITS_* of MBSEQ_HW.V4; without these\n"
           "                    options they are shown if MBSEQ_HW.V4 enables them)\n"
           "  --scale N         initial window size factor (default 1; the window is resizable)\n"
+          "  --show-unconnected\n"
+          "                    show buttons which the hardware config doesn't connect\n"
+          "                    greyed out (default: hidden)\n"
           "  --screenshot FILE save the front panel as BMP when quitting\n"
           "  --panel-test      click/turn panel elements via SDL events and check the result\n"
           "                    (needs a loaded session; see \"make check-gui\")\n"
@@ -1116,6 +1119,8 @@ int main(int argc, char *argv[])
     } else if( strcmp(argv[i], "--scale") == 0 && i+1 < argc ) {
       scale = atoi(argv[++i]);
       if( scale < 1 ) scale = 1;
+    } else if( strcmp(argv[i], "--show-unconnected") == 0 ) {
+      EMU_PANEL_ShowUnconnected(1);
     } else if( strcmp(argv[i], "--screenshot") == 0 && i+1 < argc ) {
       screenshot = argv[++i];
     } else if( strcmp(argv[i], "--blm") == 0 ) {
