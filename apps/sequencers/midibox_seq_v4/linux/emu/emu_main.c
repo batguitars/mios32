@@ -527,6 +527,49 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
                ok ? "ok  " : "FAIL", read_ok, (int)pstatus);
         failed |= !ok;
 
+        // the read buffers of the SD emulation are limited (the firmware
+        // never closes the files it reads)
+        int nbuf = EMU_SD_ReadBuffersGet();
+        printf("%s: %d read buffers kept after reading %d files (max. 64)\n",
+               (nbuf > 0 && nbuf <= 64) ? "ok  " : "FAIL", nbuf, n_files);
+        failed |= !(nbuf > 0 && nbuf <= 64);
+
+        // symlinks in the SD Card directory must not lead out of it
+        {
+          char outside[] = "/tmp/mbseq-emu-test-XXXXXX";
+          char ofile[PATH_MAX], lfile[PATH_MAX + 32], ldir[PATH_MAX + 32], buf[16] = "";
+          int sym_ok = 0, rd = -1, wr = -1, ex = -1;
+          if( mkdtemp(outside) ) {
+            snprintf(ofile, sizeof(ofile), "%s/OUT.TXT", outside);
+            FILE *f = fopen(ofile, "w");
+            if( f ) { fputs("OUTSIDE", f); fclose(f); }
+            snprintf(lfile, sizeof(lfile), "%s/LINK.TXT", dir);
+            snprintf(ldir, sizeof(ldir), "%s/LINKDIR", dir);
+            if( symlink(ofile, lfile) == 0 && symlink(outside, ldir) == 0 ) {
+              file_t ft;
+              MUTEX_SDCARD_TAKE;
+              rd = FILE_ReadOpen(&ft, "/EMUTEST/LINK.TXT");
+              if( rd >= 0 )
+                FILE_ReadClose(&ft);
+              wr = FILE_WriteOpen("/EMUTEST/LINKDIR/OUT.TXT", 1);
+              if( wr >= 0 )
+                FILE_WriteClose();
+              ex = FILE_FileExists("/EMUTEST/LINKDIR/OUT.TXT");
+              MUTEX_SDCARD_GIVE;
+              f = fopen(ofile, "r");
+              if( f ) { if( !fgets(buf, sizeof(buf), f) ) buf[0] = 0; fclose(f); }
+              sym_ok = rd < 0 && wr < 0 && ex == 0 && strcmp(buf, "OUTSIDE") == 0;
+            }
+            unlink(lfile);
+            unlink(ldir);
+            unlink(ofile);
+            rmdir(outside);
+          }
+          printf("%s: symlinks to outside the SD Card refused (read %d, write %d, exists %d, outside file %s)\n",
+                 sym_ok ? "ok  " : "FAIL", rd, wr, ex, strcmp(buf, "OUTSIDE") == 0 ? "unchanged" : "CHANGED");
+          failed |= !sym_ok;
+        }
+
         // save a change and load the pattern again: the SD emulation's read
         // buffer must not return the old file content. Peeking the name
         // first leaves the start of the pattern (with track 1) in the

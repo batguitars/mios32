@@ -18,7 +18,10 @@
  *    byte took 0.3 ms on a network share, 5.7 s for MBSEQ_HW.V4). Like the
  *    sector buffer of FatFs; dropped when the emulation writes, truncates
  *    or deletes the file, and when it is opened again after a change on
- *    the host (size or modification time).
+ *    the host (size or modification time). The firmware doesn't close the
+ *    files it reads (handles stay in use), so at most MAX_READ_BUFFERS
+ *    buffers are kept: the one of the least recently used handle is
+ *    dropped (its next read fills it again).
  *  - FA_CREATE_ALWAYS truncates, FA_CREATE_NEW fails on existing files,
  *    f_read() at EOF returns FR_OK with 0 bytes, end of f_readdir() is
  *    signalled with an empty name (all as FatFs does)
@@ -52,6 +55,7 @@
 #define MAX_HANDLES 0xffff
 
 #define READ_BLOCK 4096
+#define MAX_READ_BUFFERS 64 // 256 kB
 
 typedef struct {
   char *path;
@@ -71,6 +75,7 @@ typedef struct {
 static emu_handle_t *handles;   // only accessed with handle_mutex taken
 static int num_handles;
 static unsigned long handle_use_ctr;
+static int num_read_buffers;    // handles with a read buffer
 static pthread_mutex_t handle_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static FATFS *mounted_fs;
@@ -174,9 +179,19 @@ static int handle_alloc(const char *path, int writable, u16 *gen)
 
 static void buf_drop(emu_handle_t *h) // handle_mutex taken
 {
+  if( h->buf )
+    --num_read_buffers;
   free(h->buf);
   h->buf = NULL;
   h->buf_len = 0;
+}
+
+int EMU_SD_ReadBuffersGet(void)
+{
+  pthread_mutex_lock(&handle_mutex);
+  int n = num_read_buffers;
+  pthread_mutex_unlock(&handle_mutex);
+  return n;
 }
 
 static void handle_free(int ix)
@@ -238,9 +253,19 @@ static void buf_store(int ix, u16 gen, DWORD pos, const u8 *data, UINT len)
   emu_handle_t *h = &handles[ix];
   if( h->in_use && h->gen == gen ) {
     buf_drop(h);
+    // limit: drop the buffer of the least recently used other handle
+    if( num_read_buffers >= MAX_READ_BUFFERS ) {
+      emu_handle_t *lru = NULL;
+      for(int i=0; i<num_handles; ++i)
+        if( handles[i].buf && (!lru || handles[i].last_use < lru->last_use) )
+          lru = &handles[i];
+      if( lru )
+        buf_drop(lru);
+    }
     h->buf = b;
     h->buf_pos = pos;
     h->buf_len = len;
+    ++num_read_buffers;
     b = NULL;
   }
   pthread_mutex_unlock(&handle_mutex);

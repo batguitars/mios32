@@ -29,6 +29,8 @@ Build and test:
   make V=1                             -> show full compiler command lines
   make install                         -> ~/.local/bin/mbseq-emu + menu entry
                                           (PREFIX=/usr/local etc.; make uninstall)
+  (also from other directories: make -C <this dir>, or make -f <this dir>/Makefile;
+   the build directory is always <this dir>/build unless BUILD=... is given)
 
 Run:
   ./build/mbseq_emu [--sd DIR] [--blm] [--tpd] [--bpm] [--headless] [--scale N]
@@ -42,7 +44,9 @@ Run:
 
   SD Card: a directory, default ~/.local/share/mbseq-emu/sd (created).
            Names are matched case insensitively, only 8.3 names are visible
-           (like FatFs without long file names). On an empty directory the
+           (like FatFs without long file names). Symlinks inside the
+           directory are ignored (a FAT card has none; they could lead
+           outside of it). On an empty directory the
            firmware asks to create a session (UI), or type "new DEFAULT".
            Use a copy, not your real card: the emulation saves to it.
            Only one emulator can use a directory at a time
@@ -136,7 +140,9 @@ Self-tests ("make check"):
   2. empty SD directory: create a session like the UI would, check the files
   3. same directory again: session must load (64 patterns in bank 1); after
      reading 300 other files a pattern must still load from the bank file
-     (the firmware keeps read files open); a change of pattern A2 saved
+     (the firmware keeps read files open), with at most 64 read buffers
+     left; symlinks in the SD directory to a file and a directory outside
+     of it can't be read, written or found; a change of pattern A2 saved
      and loaded again must arrive (read buffer of the SD emulation), the
      original is saved back, and the session's pattern is loaded into
      group 1 again; then play 2 seconds via the terminal: MIDI clocks must

@@ -16,13 +16,14 @@
 
 # always the tree this Makefile belongs to: an exported MIOS32_PATH (usual
 # for the firmware toolchain) may point to another checkout, which would mix
-# the drivers/headers of two trees
+# the drivers/headers of two trees. All paths are absolute, so the build
+# also works from another directory (make -f .../linux/Makefile, make -C)
 EMU_DIR     := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 MIOS32_PATH := $(abspath $(EMU_DIR)/../../../..)
 APP_PATH    := $(abspath $(EMU_DIR)/..)
 
 comma   := ,
-BUILD   := build
+BUILD   := $(EMU_DIR)/build
 
 # make V=1 shows the full compiler command lines
 Q := $(if $(V),,@)
@@ -69,8 +70,8 @@ LCD_SOURCE := \
 	$(MIOS32_PATH)/modules/app_lcd/macos/CLcd.cpp
 
 # emulation layer
-EMU_SOURCE     := $(wildcard emu/*.c)
-EMU_CXX_SOURCE := $(wildcard emu/*.cpp)
+EMU_SOURCE     := $(wildcard $(EMU_DIR)/emu/*.c)
+EMU_CXX_SOURCE := $(wildcard $(EMU_DIR)/emu/*.cpp)
 
 C_SOURCE   := $(APP_SOURCE) $(MIOS32_SOURCE) $(MODULE_SOURCE) $(EMU_SOURCE)
 CXX_SOURCE := $(LCD_SOURCE) $(EMU_CXX_SOURCE)
@@ -80,8 +81,8 @@ CXX_SOURCE := $(LCD_SOURCE) $(EMU_CXX_SOURCE)
 ################################################################################
 
 INCLUDES := \
-	-I. \
-	-Iemu \
+	-I$(EMU_DIR) \
+	-I$(EMU_DIR)/emu \
 	-I$(APP_PATH)/core \
 	-I$(MIOS32_PATH)/include/mios32 \
 	-I$(MIOS32_PATH)/modules/app_lcd/macos \
@@ -112,7 +113,7 @@ C_WARNINGS := -Wpointer-to-int-cast -Wint-to-pointer-cast -Wno-cpp
 # visible but don't fail (e.g. seq_ui_edit.c passes an enum* as u8*)
 WARNINGS += -Wno-error=incompatible-pointer-types
 
-CPPFLAGS += $(INCLUDES) $(DEFINES) $(shell pkg-config --cflags sdl2) -include emu/emu_prelude.h -D_GNU_SOURCE -MMD -MP
+CPPFLAGS += $(INCLUDES) $(DEFINES) $(shell pkg-config --cflags sdl2) -include $(EMU_DIR)/emu/emu_prelude.h -D_GNU_SOURCE -MMD -MP
 CFLAGS   ?= -g -O1
 CFLAGS   += -std=gnu99 -fno-strict-aliasing -fcommon $(WARNINGS) $(C_WARNINGS)
 CXXFLAGS ?= -g -O1
@@ -122,7 +123,7 @@ LDLIBS   += -lpthread -lm $(shell pkg-config --libs alsa sdl2)
 
 # make SANITIZE=address,undefined   (or SANITIZE=thread) -> separate build directory
 ifdef SANITIZE
-BUILD    := build-$(subst $(comma),-,$(SANITIZE))
+BUILD    := $(EMU_DIR)/build-$(subst $(comma),-,$(SANITIZE))
 CFLAGS   += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
 CXXFLAGS += -fsanitize=$(SANITIZE) -fno-omit-frame-pointer
 LDFLAGS  += -fsanitize=$(SANITIZE)
@@ -158,29 +159,29 @@ $(BUILD)/obj/%.o: $(MIOS32_PATH)/%.cpp
 	$(Q)$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c -o $@ $<
 
 check: $(TARGET)
-	./$(TARGET) --selftest --no-sd
+	$(TARGET) --selftest --no-sd
 	rm -rf $(BUILD)/selftest-sd && mkdir -p $(BUILD)/selftest-sd
-	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
-	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd
-	./$(TARGET) --selftest --sd $(BUILD)/selftest-sd --blm --tpd --bpm
+	$(TARGET) --selftest --sd $(BUILD)/selftest-sd
+	$(TARGET) --selftest --sd $(BUILD)/selftest-sd
+	$(TARGET) --selftest --sd $(BUILD)/selftest-sd --blm --tpd --bpm
 	rm -rf $(BUILD)/stress-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/stress-sd
-	./$(TARGET) --stress-test --no-config --sd $(BUILD)/stress-sd --no-midi --quiet --run-for 10
+	$(TARGET) --stress-test --no-config --sd $(BUILD)/stress-sd --no-midi --quiet --run-for 10
 	rm -rf $(BUILD)/wilba-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/wilba-sd
-	cp ../hwcfg/wilba_tpd/MBSEQ_HW.V4 $(BUILD)/wilba-sd/
-	./$(TARGET) --selftest --no-config --sd $(BUILD)/wilba-sd --blm --tpd --bpm
+	cp $(APP_PATH)/hwcfg/wilba_tpd/MBSEQ_HW.V4 $(BUILD)/wilba-sd/
+	$(TARGET) --selftest --no-config --sd $(BUILD)/wilba-sd --blm --tpd --bpm
 	rm -rf $(BUILD)/midiphy-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/midiphy-sd
-	cp ../hwcfg/midiphy_lh/MBSEQ_HW.V4 $(BUILD)/midiphy-sd/
-	./$(TARGET) --selftest --no-config --sd $(BUILD)/midiphy-sd --blm --tpd --bpm
+	cp $(APP_PATH)/hwcfg/midiphy_lh/MBSEQ_HW.V4 $(BUILD)/midiphy-sd/
+	$(TARGET) --selftest --no-config --sd $(BUILD)/midiphy-sd --blm --tpd --bpm
 
 # front panel: synthetic mouse events in an invisible window, on a copy of
 # the session created by "make check"
 check-gui: check
 	rm -rf $(BUILD)/panel-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/panel-sd
-	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
+	SDL_VIDEODRIVER=offscreen $(TARGET) --panel-test --sd $(BUILD)/panel-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel.bmp < /dev/null
-	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/wilba-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm --cv \
+	SDL_VIDEODRIVER=offscreen $(TARGET) --panel-test --no-config --sd $(BUILD)/wilba-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm --cv \
 	  --screenshot $(BUILD)/panel-wilba.bmp < /dev/null
-	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/midiphy-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
+	SDL_VIDEODRIVER=offscreen $(TARGET) --panel-test --no-config --sd $(BUILD)/midiphy-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel-midiphy.bmp < /dev/null
 
 # installs into ~/.local by default (no root required):
@@ -194,8 +195,8 @@ ICONDIR := $(PREFIX)/share/icons/hicolor/scalable/apps
 install: $(TARGET)
 	install -D -m 755 $(TARGET) $(DESTDIR)$(BINDIR)/mbseq-emu
 	install -d $(DESTDIR)$(APPDIR)
-	sed 's#@BINDIR@#$(BINDIR)#' desktop/mbseq-emu.desktop.in > $(DESTDIR)$(APPDIR)/mbseq-emu.desktop
-	install -D -m 644 desktop/mbseq-emu.svg $(DESTDIR)$(ICONDIR)/mbseq-emu.svg
+	sed 's#@BINDIR@#$(BINDIR)#' $(EMU_DIR)/desktop/mbseq-emu.desktop.in > $(DESTDIR)$(APPDIR)/mbseq-emu.desktop
+	install -D -m 644 $(EMU_DIR)/desktop/mbseq-emu.svg $(DESTDIR)$(ICONDIR)/mbseq-emu.svg
 	-update-desktop-database $(DESTDIR)$(APPDIR) 2>/dev/null
 	@echo "Installed. Default options for the menu entry: ~/.config/mbseq-emu/options (e.g. --blm --tpd --bpm)"
 

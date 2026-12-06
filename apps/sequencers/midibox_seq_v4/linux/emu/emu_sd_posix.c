@@ -12,7 +12,10 @@
  *    (a card copied with Linux' vfat "shortname=lower" has lower case names)
  *  - FatFs is configured without long file names (_USE_LFN 0): directory
  *    listings only contain names which fit into 8.3, upper case
- *  - ".." and absolute host paths can't escape the SD Card directory
+ *  - ".." and absolute host paths can't escape the SD Card directory, and
+ *    neither can symbolic links (a FAT volume has none): paths through a
+ *    symlink below the SD Card directory are refused, and listings don't
+ *    show symlinks. The SD Card directory itself may be a symlink.
  */
 
 #include <ctype.h>
@@ -133,6 +136,11 @@ int EMU_SD_PathResolve(const char *fat_path, char *host_path, size_t size)
     host_path[len++] = '/';
     strcpy(host_path + len, component);
     len += strlen(component);
+
+    // symlinks could lead out of the SD Card directory
+    struct stat st;
+    if( lstat(host_path, &st) == 0 && S_ISLNK(st.st_mode) )
+      return -1;
   }
 
   return 0;
@@ -278,8 +286,8 @@ int EMU_SD_DirRead(const void *owner, emu_sd_dirent_t *ent)
       continue; // not visible without LFN support
     if( snprintf(full, sizeof(full), "%s/%s", d->path, de->d_name) >= (int)sizeof(full) )
       continue;
-    if( stat(full, &st) < 0 )
-      continue;
+    if( lstat(full, &st) < 0 || S_ISLNK(st.st_mode) )
+      continue; // (symlinks can't be opened, see EMU_SD_PathResolve())
 
     ent->is_dir = S_ISDIR(st.st_mode);
     ent->read_only = (st.st_mode & S_IWUSR) ? 0 : 1;
