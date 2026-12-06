@@ -169,11 +169,17 @@ Self-tests ("make check"):
      second with mixer map coupling and load time logging (both send MIDI
      from within a critical section), and a MIDI file played in parallel
      (its player reads from the SD Card in the MIDI task, with MIDI OUT
-     taken); a watchdog fails on a deadlock. Then with a slow SD Card
+     taken); a watchdog fails on a deadlock. Then song mode: a song in RAM
+     alternates mixer map and pattern steps (the MIDI task loads the map
+     from the SD Card with MIDI OUT taken), a song step every 3 steps, and
+     Play is pressed every 0.5 s (a restart loads the first patterns in the
+     MIDI task). Then with a slow SD Card
      (EMU_SD_DELAY_US, also usable for manual tests): pattern loads must not
      stop the sequencer clock (no lost ticks), and pattern saves from the
      button handler context must not stop the MIDI output (min. 90% of the
-     ticks, max. 250 mS between two MIDI clocks: room for host delays)
+     ticks, max. 250 mS between two MIDI clocks: room for host delays).
+     It writes to the SD Card directory (a temporary MIDI file, and the
+     current pattern of group 1 into its own slot): run it on a copy
   7. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
      uses keyboard shortcuts (incl. key + mouse on the same button, Shift
      for FAST) with synthetic SDL events while the real threads run; again
@@ -214,6 +220,14 @@ Firmware changes (../core, also built into the hardware firmware):
            program changes/mixer maps (MIDI OUT) - on the hardware with exact
            timing, in the emulation about once per 5 minutes of the stress
            test. The MacOS/iPad emulations got the same function (unbuilt).
+  core/seq_pattern.c, core/tasks.h:
+           SEQ_PATTERN_Handler() takes MIDI OUT before its critical section,
+           but never waits for it while holding the SD Card mutex
+           (MUTEX_MIDIOUT_TRYTAKE; if busy: give the SD Card back, yield,
+           retry). Before, the MIDI task could deadlock with it in song mode
+           (song step with a mixer map: SEQ_MIXER_Load(); song restart:
+           SEQ_PATTERN_Load()), both wait for the SD Card with MIDI OUT
+           taken. Found with the stress test (song phase).
   core/seq_terminal.c: no memory dumps in the emulation (target addresses)
   core/seq_file_presets.c: array sizes via sizeof(element) (64bit hosts)
   core/sources.mk: source list shared by the firmware and emulation builds

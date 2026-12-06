@@ -31,8 +31,10 @@
  * Earlier versions took the MIDI OUT mutex in portENTER_CRITICAL(), which
  * deadlocked with the MIDI file player (SD Card -> MIDI OUT in the 1 mS
  * task, MIDI OUT -> SD Card in the RT thread).
- * MIOS32_IRQ_Disable() doesn't take the RT task mutex: the timer/SRIO
- * "interrupts" use it and must not wait for the MIDI task.
+ * MIOS32_IRQ_Disable() doesn't take the RT task mutex: the "interrupt-like"
+ * users (SRIO scan in the RT thread, MIDI receive and panel threads) must not
+ * wait for the MIDI task. The timer callbacks don't use the IRQ mutex at all
+ * (see below).
  *
  * Interrupts above the RTOS priority (the BPM timer, MIOS32_IRQ_PRIO_HIGHEST):
  * on the target portENTER_CRITICAL() only raises BASEPRI to
@@ -322,15 +324,29 @@ static void task_mutex_give(pthread_mutex_t *m, lock_info_t *li, int *depth)
 void TASKS_SDCardSemaphoreTake(void) { TASK_TAKE(sdcard); }
 void TASKS_SDCardSemaphoreGive(void) { TASK_GIVE(sdcard); }
 
-// MUTEX_SDCARD_TRYTAKE(): 1 if taken without waiting, 0 if busy
+// MUTEX_*_TRYTAKE(): 1 if taken without waiting, 0 if busy. Like
+// task_mutex_take(): another thread can't take it while the RT tick runs
+// (on the target a lower priority task doesn't run then)
+static int task_mutex_trytake(pthread_mutex_t *m, lock_info_t *li, int *depth, void *caller)
+{
+  if( pthread_mutex_trylock(m) != 0 )
+    return 0;
+  if( *depth == 0 && irq_depth == 0 && rt_task_depth == 0 ) {
+    if( pthread_mutex_trylock(&rt_task_mutex) != 0 ) {
+      pthread_mutex_unlock(m);
+      return 0; // the RT tick runs
+    }
+    pthread_mutex_unlock(&rt_task_mutex);
+  }
+  lock_dbg(m, li, caller); // recursive: no wait (for the lock diagnostics)
+  pthread_mutex_unlock(m); // drop the count of the trylock
+  ++*depth;
+  return 1;
+}
+
 int TASKS_SDCardSemaphoreTryTake(void)
 {
-  if( pthread_mutex_trylock(&sdcard_mutex) != 0 )
-    return 0;
-  lock_dbg(&sdcard_mutex, &sdcard_info, __builtin_return_address(0)); // recursive: no wait (for the lock diagnostics)
-  pthread_mutex_unlock(&sdcard_mutex); // drop the count of the trylock
-  ++sdcard_depth;
-  return 1;
+  return task_mutex_trytake(&sdcard_mutex, &sdcard_info, &sdcard_depth, __builtin_return_address(0));
 }
 
 void TASKS_MIDIINSemaphoreTake(void) { TASK_TAKE(midiin); }
@@ -338,6 +354,10 @@ void TASKS_MIDIINSemaphoreGive(void) { TASK_GIVE(midiin); }
 
 void TASKS_MIDIOUTSemaphoreTake(void) { TASK_TAKE(midiout); }
 void TASKS_MIDIOUTSemaphoreGive(void) { TASK_GIVE(midiout); }
+int TASKS_MIDIOUTSemaphoreTryTake(void)
+{
+  return task_mutex_trytake(&midiout_mutex, &midiout_info, &midiout_depth, __builtin_return_address(0));
+}
 
 void TASKS_LCDSemaphoreTake(void) { TASK_TAKE(lcd); }
 void TASKS_LCDSemaphoreGive(void) { TASK_GIVE(lcd); }

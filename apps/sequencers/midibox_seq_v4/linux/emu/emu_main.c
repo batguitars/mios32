@@ -42,6 +42,7 @@
 #include "seq_midply.h"
 #include "seq_cc.h"
 #include "seq_midi_port.h"
+#include "seq_song.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -716,8 +717,9 @@ static void usage(const char *prog)
           "  --no-config       ignore the options file (see below)\n"
           "  --selftest        boot headless, run some seconds of firmware time and check\n"
           "                    the LCD output (and the session files if --sd is given)\n"
-          "  --stress-test     headless with real threads: pattern changes while playing,\n"
-          "                    fails on a deadlock (--run-for sets the duration, default 10 s)\n"
+          "  --stress-test     headless with real threads: pattern changes and saves while\n"
+          "                    playing, fails on a deadlock or stalls (--run-for sets the\n"
+          "                    duration, default 10 s). Writes to the SD Card: use a copy\n"
           "\n"
           "Options file: $XDG_CONFIG_HOME/mbseq-emu/options (~/.config/mbseq-emu/options),\n"
           "e.g. \"--blm --tpd --bpm\"; inserted before the command line options.\n"
@@ -1312,7 +1314,7 @@ static void stress_stop_midi_file(void)
 
 // Save button while playing: executed in the context of TASK_Hooks (the
 // button handlers), stores the pattern of group 1 (into its own slot)
-static _Atomic int stress_saves, stress_save_errors;
+static _Atomic int stress_saves, stress_save_errors, stress_saves_requested;
 static _Atomic long stress_save_max_us;
 static void stress_save_pattern(void)
 {
@@ -1325,6 +1327,61 @@ static void stress_save_pattern(void)
   if( us > atomic_load(&stress_save_max_us) )
     atomic_store(&stress_save_max_us, us);
   atomic_fetch_add(&stress_saves, 1);
+}
+
+// Song mode: in the MIDI task, a song step with a mixer map action loads the
+// map from the SD Card (SEQ_SONG_NextPos() -> SEQ_MIXER_Load()) and a
+// (re)start loads the patterns of the first step immediately
+// (SEQ_SONG_Reset() -> SEQ_PATTERN_Load()), both with MIDI OUT taken, while
+// the Period1mS task runs SEQ_PATTERN_Handler() every mS (SD Card mutex,
+// critical section, MIDI OUT for the pattern change requests of the UI).
+// The song (5 steps, RAM only) changes every 3 steps:
+//   0: mixer map 1, 1: patterns 1, 2: mixer map 2, 3: patterns 2, 4: jump to 0
+#define STRESS_SONG_STEPS 5
+static seq_song_step_t stress_song_backup[STRESS_SONG_STEPS];
+static u8 stress_song_backup_active, stress_song_backup_steps_per_measure;
+
+static void stress_song_start(void)
+{
+  stress_song_backup_active = SEQ_SONG_ActiveGet();
+  stress_song_backup_steps_per_measure = seq_core_steps_per_measure;
+  for(int i=0; i<STRESS_SONG_STEPS; ++i)
+    stress_song_backup[i] = SEQ_SONG_StepEntryGet(i);
+
+  for(int k=0; k<2; ++k) {
+    seq_song_step_t m, p;
+    m.ALL = 0;
+    m.action = SEQ_SONG_ACTION_SelMixerMap;
+    m.action_value = k;
+    SEQ_SONG_StepEntrySet(2*k, m);
+
+    p.ALL = 0;
+    p.action = SEQ_SONG_ACTION_Loop1;
+    p.pattern_g1 = (0 << 3) | k; // A1/A2 .. D1/D2, bank 1 (like stress_change_pattern())
+    p.pattern_g2 = (1 << 3) | k;
+    p.pattern_g3 = (2 << 3) | k;
+    p.pattern_g4 = (3 << 3) | k;
+    SEQ_SONG_StepEntrySet(2*k+1, p);
+  }
+  seq_song_step_t j;
+  j.ALL = 0;
+  j.action = SEQ_SONG_ACTION_JmpPos;
+  j.action_value = 0;
+  SEQ_SONG_StepEntrySet(4, j);
+
+  seq_core_steps_per_measure = 3-1;
+  SEQ_SONG_ActiveSet(1);
+  SEQ_SONG_PosSet(0);
+  atomic_store(&stress_ui_done, 1);
+}
+
+static void stress_song_stop(void)
+{
+  SEQ_SONG_ActiveSet(stress_song_backup_active);
+  seq_core_steps_per_measure = stress_song_backup_steps_per_measure;
+  for(int i=0; i<STRESS_SONG_STEPS; ++i)
+    SEQ_SONG_StepEntrySet(i, stress_song_backup[i]);
+  atomic_store(&stress_ui_done, 1);
 }
 
 // executes fn in the Period1mS task and waits until it has been done
@@ -1370,10 +1427,14 @@ static int stress_test(double seconds, const char *sd_dir)
     pthread_t wd;
     pthread_create(&wd, NULL, stress_watchdog, NULL);
 
-    // phase 1: normal; phase 2: very slow SD Card (pattern loads); phase 3:
-    // slow SD Card and the pattern is saved every second (Save button)
-    double load_start = seconds * 0.4, save_start = seconds * 0.7;
-    int phase = 1;
+    // phase 1: normal; song phase: song mode (see above) and Play pressed
+    // every 0.5 s; phase 2: very slow SD Card (pattern loads); phase 3: slow
+    // SD Card and the pattern is saved every second (Save button)
+    double song_start = seconds * 0.3, load_start = seconds * 0.5, save_start = seconds * 0.75;
+    int phase = 1, song_ok = 1;
+    u32 song_steps = 0, song_restarts = 0;
+    s32 last_song_pos = -1;
+    struct timespec last_restart = { 0 };
     u32 slow_tick0 = 0, slow_resyncs0 = 0, slow_ticks = 0, slow_resyncs = 0;
     double slow_dt = 0;
     struct timespec slow_t0 = { 0 }, last_save = { 0 };
@@ -1387,6 +1448,31 @@ static int stress_test(double seconds, const char *sd_dir)
       nanosleep(&w, NULL);
       clock_gettime(CLOCK_MONOTONIC, &now);
       double t = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
+      if( phase == 1 && t >= song_start ) {
+        phase = 10; // song
+        song_ok = stress_ui_call(stress_song_start);
+        last_restart = now;
+      }
+      if( phase == 10 ) {
+        s32 pos = SEQ_SONG_PosGet();
+        if( pos != last_song_pos ) {
+          if( last_song_pos >= 0 )
+            ++song_steps;
+          last_song_pos = pos;
+        }
+        // (none in the last 0.6 s: a restart resets the tick counter of the next phase)
+        if( (now.tv_sec - last_restart.tv_sec) + (now.tv_nsec - last_restart.tv_nsec) / 1e9 >= 0.5 &&
+            t < load_start - 0.6 ) {
+          EMU_MIDI_TerminalInput("play"); // restart (in the MIDI task: SEQ_SONG_Reset())
+          ++song_restarts;
+          last_restart = now;
+        }
+      }
+      if( phase == 10 && t >= load_start ) {
+        if( !stress_ui_call(stress_song_stop) )
+          song_ok = 0;
+        phase = 1;
+      }
       if( phase == 1 && t >= load_start ) {
         phase = 2;
         EMU_SD_DelaySet(STRESS_LOAD_SD_DELAY_US);
@@ -1404,11 +1490,15 @@ static int stress_test(double seconds, const char *sd_dir)
       }
       if( phase == 3 && !EMU_TasksHooksCallPending() &&
           (now.tv_sec - last_save.tv_sec) + (now.tv_nsec - last_save.tv_nsec) / 1e9 >= 1.0 ) {
+        atomic_fetch_add(&stress_saves_requested, 1);
         EMU_TasksCallInHooks(stress_save_pattern);
         last_save = now;
       }
     } while( (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9 < seconds );
 
+    // a save may still run (short --run-for): wait for it (max. 10 s)
+    for(int i=0; i<1000 && atomic_load(&stress_saves) < atomic_load(&stress_saves_requested); ++i)
+      nanosleep(&d, NULL);
     long clock_gap_us = EMU_MIDI_ClockGapMaxGet(0);
     EMU_SD_DelaySet(0);
 
@@ -1425,6 +1515,13 @@ static int stress_test(double seconds, const char *sd_dir)
 
     printf("ok  : %u pattern change requests in %.0f s while playing, no deadlock (tick %u)\n",
            (unsigned)atomic_load(&stress_changes), seconds, (unsigned)SEQ_BPM_TickGet());
+
+    // song mode: the song must have advanced (song steps and restarts)
+    int song_steps_ok = song_ok && song_steps >= 2;
+    printf("%s: song mode with mixer map steps: %u song position changes, %u restarts\n",
+           song_steps_ok ? "ok  " : "FAIL", (unsigned)song_steps, (unsigned)song_restarts);
+    if( !song_steps_ok )
+      status = 1;
 
     // slow SD Card: pattern loads (in a critical section) must not stop the
     // sequencer clock (on the target the BPM timer interrupt isn't masked by

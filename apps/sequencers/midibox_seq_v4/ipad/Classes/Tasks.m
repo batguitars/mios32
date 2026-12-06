@@ -50,6 +50,7 @@ void TASKS_MIDIINSemaphoreGive(void) { [MIDIINSemaphore unlock]; }
 
 void TASKS_MIDIOUTSemaphoreTake(void) { [MIDIOUTSemaphore lock]; }
 void TASKS_MIDIOUTSemaphoreGive(void) { [MIDIOUTSemaphore unlock]; }
+int  TASKS_MIDIOUTSemaphoreTryTake(void) { return [MIDIOUTSemaphore tryLock] ? 1 : 0; }
 
 void TASKS_LCDSemaphoreTake(void) { [LCDSemaphore lock]; }
 void TASKS_LCDSemaphoreGive(void) { [LCDSemaphore unlock]; }

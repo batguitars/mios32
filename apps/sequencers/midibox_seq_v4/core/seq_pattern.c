@@ -180,6 +180,16 @@ s32 SEQ_PATTERN_Handler(void)
 #endif
 
   MUTEX_SDCARD_TAKE; // take SD Card Mutex before entering critical section, because within the section we won't get it anymore -> hangup
+  // the same for MIDI OUT (program changes, mixer maps, debug messages), but
+  // never wait for it while holding the SD Card: the MIDI task takes MIDI OUT
+  // first and may wait for the SD Card (song steps with mixer maps, song
+  // restart, MIDI file player) -> deadlock. If MIDI OUT is busy, give the
+  // SD Card back, so that its owner can finish, and try again.
+  while( !MUTEX_MIDIOUT_TRYTAKE() ) {
+    MUTEX_SDCARD_GIVE;
+    taskYIELD();
+    MUTEX_SDCARD_TAKE;
+  }
   portENTER_CRITICAL();
 
   if( seq_pattern_log_load_time ) {
@@ -235,6 +245,7 @@ s32 SEQ_PATTERN_Handler(void)
   }
   u32 stopwatch_delta = MIOS32_STOPWATCH_ValueGet();
   portEXIT_CRITICAL();
+  MUTEX_MIDIOUT_GIVE;
   MUTEX_SDCARD_GIVE;
   
 #if LED_PERFORMANCE_MEASURING

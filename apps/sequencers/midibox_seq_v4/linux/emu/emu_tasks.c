@@ -445,13 +445,17 @@ s32 EMU_TasksStart(void)
   }
 
   // below the RT thread (40), like prio +3 below the MIDI task
-  if( thread_create_prio(&hooks_thread, hooks_thread_func, (void *)EMU_TickHooks, 35) != 0 ||
-      thread_create_prio(&midi_hooks_thread, hooks_thread_func, (void *)EMU_TickMIDIHooks, 35) != 0 ) {
+  int hooks_ok = thread_create_prio(&hooks_thread, hooks_thread_func, (void *)EMU_TickHooks, 35) == 0;
+  int midi_hooks_ok = hooks_ok &&
+    thread_create_prio(&midi_hooks_thread, hooks_thread_func, (void *)EMU_TickMIDIHooks, 35) == 0;
+  if( !midi_hooks_ok ) {
     tasks_running = 0;
     pthread_join(rt_thread, NULL);
     pthread_join(period1ms_thread, NULL);
     pthread_join(lowprio_thread, NULL);
-    return -1; // (a started hooks thread is left running: the program exits)
+    if( hooks_ok )
+      pthread_join(hooks_thread, NULL);
+    return -1;
   }
   hooks_threads_started = 1;
 

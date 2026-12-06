@@ -84,12 +84,17 @@ extern "C" {
 #ifdef MIOS32_FAMILY_EMULATION
   extern void TASKS_MIDIOUTSemaphoreTake(void);
   extern void TASKS_MIDIOUTSemaphoreGive(void);
+  extern int TASKS_MIDIOUTSemaphoreTryTake(void);
 # define MUTEX_MIDIOUT_TAKE { TASKS_MIDIOUTSemaphoreTake(); }
 # define MUTEX_MIDIOUT_GIVE { TASKS_MIDIOUTSemaphoreGive(); }
+# define MUTEX_MIDIOUT_TRYTAKE() (TASKS_MIDIOUTSemaphoreTryTake())
 #else
   extern xSemaphoreHandle xMIDIOUTSemaphore;
 # define MUTEX_MIDIOUT_TAKE { if( xMIDIOUTSemaphore ) while( xSemaphoreTakeRecursive(xMIDIOUTSemaphore, (portTickType)1) != pdTRUE ); }
 # define MUTEX_MIDIOUT_GIVE { if( xMIDIOUTSemaphore ) xSemaphoreGiveRecursive(xMIDIOUTSemaphore); }
+// takes the MIDI OUT mutex only if it is available immediately: returns 1 if
+// taken (or not created yet, like MUTEX_MIDIOUT_TAKE), 0 if not
+# define MUTEX_MIDIOUT_TRYTAKE() (!xMIDIOUTSemaphore || xSemaphoreTakeRecursive(xMIDIOUTSemaphore, (portTickType)0) == pdTRUE)
 #endif
 
 
