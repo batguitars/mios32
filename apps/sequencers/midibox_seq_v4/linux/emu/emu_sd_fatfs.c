@@ -33,12 +33,14 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <time.h>
 
 #include <mios32.h>
 #include <ff.h>
@@ -289,8 +291,35 @@ static FRESULT errno_to_fresult(int err)
   }
 }
 
+// Test knob: EMU_SD_DELAY_US=n (or EMU_SD_DelaySet()) delays each access to
+// the host file system by n uS, like a slow SD Card or network share
+// (opening a file on a virtiofs share takes ~300 uS)
+static atomic_long sd_delay_us;
+
+__attribute__((constructor))
+static void sd_delay_init(void)
+{
+  const char *e = getenv("EMU_SD_DELAY_US");
+  atomic_store(&sd_delay_us, (e && e[0]) ? atol(e) : 0);
+}
+
+void EMU_SD_DelaySet(long us)
+{
+  atomic_store(&sd_delay_us, us);
+}
+
+static void sd_delay(void)
+{
+  long us = atomic_load(&sd_delay_us);
+  if( us > 0 ) {
+    struct timespec t = { us / 1000000, (us % 1000000) * 1000 };
+    nanosleep(&t, NULL);
+  }
+}
+
 static FRESULT resolve(const XCHAR *path, char *host_path)
 {
+  sd_delay();
   if( !EMU_SD_Available() )
     return FR_NOT_READY;
   if( EMU_SD_PathResolve(path, host_path, PATH_MAX) < 0 )
@@ -424,6 +453,7 @@ FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br)
     return FR_OK;
   }
 
+  sd_delay();
   if( (f = fopen(host_path, "rb")) == NULL )
     return errno_to_fresult(errno);
   if( fseek(f, (long)fp->fptr, SEEK_SET) < 0 ) {
@@ -470,6 +500,7 @@ FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw)
     return FR_DENIED;
 
   buf_invalidate_path(host_path);
+  sd_delay();
   if( (f = fopen(host_path, "r+b")) == NULL )
     return errno_to_fresult(errno);
   if( fseek(f, (long)fp->fptr, SEEK_SET) < 0 ) {

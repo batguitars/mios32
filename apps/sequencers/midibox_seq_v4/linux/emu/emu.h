@@ -20,6 +20,10 @@ extern void EMU_TickRT(void);
 // emu_rtos.c: the RT thread runs a tick (see there)
 extern void EMU_RTOS_RTTaskBegin(void);
 extern void EMU_RTOS_RTTaskEnd(void);
+extern void EMU_RTOS_ISRBegin(void);
+extern void EMU_RTOS_ISREnd(void);
+extern void EMU_TickHooks(void);
+extern void EMU_TickMIDIHooks(void);
 extern void EMU_TickPeriod1mS(void);
 extern void EMU_TickLowPrio(void);
 extern void EMU_Tick1mS(void);
@@ -28,6 +32,8 @@ extern void EMU_TasksStop(void);
 extern void EMU_TasksStatsPrint(FILE *f);
 extern void EMU_TasksStatsPrintInterval(FILE *f);
 extern void EMU_TasksCallInUI(void (*fn)(void));
+extern void EMU_TasksCallInHooks(void (*fn)(void));
+extern int  EMU_TasksHooksCallPending(void);
 extern int  EMU_TasksUICallPending(void);
 
 // emu_midi.c
@@ -38,6 +44,7 @@ extern void EMU_MIDI_DebugOutputEnable(int enable);
 extern void EMU_MIDI_TerminalInput(const char *line);
 extern void EMU_MIDI_TxStatsGet(u32 *note_on, u32 *clock);
 extern u32 EMU_MIDI_TxNoteOnsGet(mios32_midi_port_t port);
+extern long EMU_MIDI_ClockGapMaxGet(int reset);
 
 // emu_timer.c
 extern void EMU_TIMER_ManualModeSet(int enable);
@@ -60,7 +67,7 @@ extern void EMU_LCD_ColorsGet(u8 device, u8 bg[3], u8 fg[3]);
 extern s32  EMU_INPUT_ButtonSet(u32 pin, int pressed);
 extern s32  EMU_INPUT_ButtonAvailable(u32 pin);
 extern s32  EMU_INPUT_EncoderAdd(u32 encoder, s32 incrementer);
-extern void EMU_INPUT_RTHook(void);
+extern void EMU_INPUT_Hook(void);
 
 // emu_matrix.c (virtual 16x4 BLM, TPD, BPM display, BLM8X8 front panel matrices)
 extern void EMU_MATRIX_ForceBLM(int enable);

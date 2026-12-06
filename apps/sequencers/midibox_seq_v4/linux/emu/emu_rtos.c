@@ -33,6 +33,16 @@
  * task, MIDI OUT -> SD Card in the RT thread).
  * MIOS32_IRQ_Disable() doesn't take the RT task mutex: the timer/SRIO
  * "interrupts" use it and must not wait for the MIDI task.
+ *
+ * Interrupts above the RTOS priority (the BPM timer, MIOS32_IRQ_PRIO_HIGHEST):
+ * on the target portENTER_CRITICAL() only raises BASEPRI to
+ * configMAX_SYSCALL_INTERRUPT_PRIORITY, while MIOS32_IRQ_Disable() sets
+ * PRIMASK (all interrupts). So the timer interrupt runs during critical
+ * sections (e.g. while SEQ_PATTERN_Handler() loads patterns from the SD
+ * Card), but not while a task has disabled the IRQs. Here the timer
+ * callbacks run in "ISR context" (EMU_RTOS_ISRBegin()/End()) and only take
+ * the PRIMASK mutex, which tasks take within MIOS32_IRQ_Disable() (lock order
+ * IRQ -> PRIMASK; the timer callbacks take nothing else).
  */
 
 #include <dlfcn.h> // dladdr(): -D_GNU_SOURCE in the Makefile (the prelude includes system headers first)
@@ -52,6 +62,7 @@ static pthread_mutex_t midiin_mutex;
 static pthread_mutex_t midiout_mutex;
 static pthread_mutex_t lcd_mutex;
 static pthread_mutex_t rt_task_mutex; // see above
+static pthread_mutex_t primask_mutex; // see above
 
 // Diagnostics (EMU_LOCK_DEBUG=1): reports locks which are held for more
 // than 20 mS, with the code address of the outermost lock call
@@ -68,12 +79,14 @@ typedef struct {
 static __thread int irq_depth;
 static __thread int crit_took_rt_task;
 static __thread int rt_task_depth;
+// per thread: runs an "interrupt" above the RTOS priority (see above)
+static __thread int isr_context;
 // per thread nesting of the task mutexes (for recursive takes)
 static __thread int sdcard_depth, midiin_depth, midiout_depth, lcd_depth;
 
 static lock_info_t irq_info = { "IRQ/critical" }, sdcard_info = { "SD Card" },
   midiin_info = { "MIDI IN" }, midiout_info = { "MIDI OUT" }, lcd_info = { "LCD" },
-  rt_task_info = { "RT task" };
+  rt_task_info = { "RT task" }, primask_info = { "PRIMASK" };
 static int lock_debug = -1;
 
 static void report(const char *what, lock_info_t *li, long us, void *caller)
@@ -135,6 +148,7 @@ static void EMU_RTOS_Init(void)
   pthread_mutex_init(&midiout_mutex, &attr);
   pthread_mutex_init(&lcd_mutex, &attr);
   pthread_mutex_init(&rt_task_mutex, &attr);
+  pthread_mutex_init(&primask_mutex, &attr);
   pthread_mutexattr_destroy(&attr);
 
   const char *dbg = getenv("EMU_LOCK_DEBUG");
@@ -147,16 +161,36 @@ static void EMU_RTOS_Init(void)
 /////////////////////////////////////////////////////////////////////////////
 s32 MIOS32_IRQ_Disable(void)
 {
-  LOCK(irq_mutex, irq_info);
-  ++irq_depth;
+  if( !isr_context ) {
+    LOCK(irq_mutex, irq_info);
+    ++irq_depth;
+  }
+  LOCK(primask_mutex, primask_info);
   return 0;
 }
 
 s32 MIOS32_IRQ_Enable(void)
 {
-  --irq_depth;
-  UNLOCK(irq_mutex, irq_info);
+  UNLOCK(primask_mutex, primask_info);
+  if( !isr_context ) {
+    --irq_depth;
+    UNLOCK(irq_mutex, irq_info);
+  }
   return 0;
+}
+
+// interrupt above the RTOS priority (see top of file): waits only for tasks
+// which have disabled the IRQs, not for critical sections
+void EMU_RTOS_ISRBegin(void)
+{
+  ++isr_context;
+  LOCK(primask_mutex, primask_info);
+}
+
+void EMU_RTOS_ISREnd(void)
+{
+  UNLOCK(primask_mutex, primask_info);
+  --isr_context;
 }
 
 

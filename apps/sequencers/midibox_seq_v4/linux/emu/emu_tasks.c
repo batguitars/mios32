@@ -8,9 +8,16 @@
  * (programming_models/traditional/main.c, ../mios32/tasks.c):
  *
  *  RT thread  (SCHED_FIFO if permitted, every 1 mS, absolute deadlines):
- *     tick hook (timestamp, SRIO scan), TASK_MIDI (prio +4),
- *     TASK_Hooks + TASK_MIDI_Hooks (DIN/ENC/MIDI receive, prio +3)
+ *     tick hook (timestamp, SRIO scan), TASK_MIDI (prio +4)
  *     -> everything which determines the sequencer timing
+ *
+ *  Hooks and MIDI hooks threads (SCHED_FIFO below the RT thread if
+ *  permitted, every 1 mS like vTaskDelayUntil(), after the RT tick):
+ *     TASK_Hooks (prio +3): DIN/ENC handlers (buttons, encoders)
+ *     TASK_MIDI_Hooks (prio +3): MIDI receive handler
+ *     On the target the MIDI task preempts them: a button handler which
+ *     saves a pattern (~1500 file accesses) or a program change which loads
+ *     a song doesn't stop the sequencer. In the RT thread they did.
  *
  *  Period1mS thread (normal priority, every 1 mS, after the RT tick):
  *     TASK_Period1mS (prio +2): pattern changes, LED/menu handlers.
@@ -64,7 +71,8 @@
 #define NSEC_PER_MS 1000000L
 
 static atomic_int tasks_running;
-static pthread_t rt_thread, period1ms_thread, lowprio_thread;
+static pthread_t rt_thread, period1ms_thread, lowprio_thread, hooks_thread, midi_hooks_thread;
+static int hooks_threads_started;
 static int rt_thread_is_fifo;
 
 // timing statistics of the RT thread
@@ -128,36 +136,63 @@ void EMU_Boot(void)
 }
 
 
+// test hook: function executed once in the context of TASK_Hooks (like a
+// button handler), see EMU_TasksCallInHooks()
+static void (*_Atomic hooks_call)(void);
+
+void EMU_TasksCallInHooks(void (*fn)(void))
+{
+  atomic_store(&hooks_call, fn);
+}
+
+int EMU_TasksHooksCallPending(void)
+{
+  return atomic_load(&hooks_call) != NULL;
+}
+
+
 /////////////////////////////////////////////////////////////////////////////
 // One millisecond of the high priority tasks
 /////////////////////////////////////////////////////////////////////////////
-void EMU_TickRT(void)
+// vApplicationTickHook()
+static void tick_hook(void)
 {
-  // the other threads don't enter critical sections or take the task
-  // mutexes while the tick runs (like on the target, see emu_rtos.c)
-  EMU_RTOS_RTTaskBegin();
-
-  // vApplicationTickHook()
   MIOS32_TIMESTAMP_Inc();
   APP_SRIO_ServicePrepare();
   MIOS32_IRQ_Disable(); // the scan runs in IRQ context on the target
   MIOS32_SRIO_ScanStart(SRIO_ServiceFinish);
   MIOS32_IRQ_Enable();
+  EMU_MATRIX_RTHook(); // --blm/--tpd configuration after MBSEQ_HW.V4 (SRIO setup)
+}
 
-  // TASK_Hooks()
+void EMU_TickRT(void)
+{
+  // the other threads don't enter critical sections or take the task
+  // mutexes while the tick runs (like on the target, see emu_rtos.c)
+  EMU_RTOS_RTTaskBegin();
+  tick_hook();
+  SEQ_TASK_MIDI(); // ../mios32/tasks.c: TASK_MIDI()
+  EMU_RTOS_RTTaskEnd();
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// One run of TASK_Hooks / TASK_MIDI_Hooks (prio +3)
+/////////////////////////////////////////////////////////////////////////////
+void EMU_TickHooks(void)
+{
   MIOS32_DIN_Handler(APP_DIN_NotifyToggle);
   MIOS32_ENC_Handler(APP_ENC_NotifyChange);
-  EMU_INPUT_RTHook(); // encoders of the emulated control surface
-  EMU_MATRIX_RTHook(); // --blm/--tpd configuration after MBSEQ_HW.V4
+  EMU_INPUT_Hook(); // encoders of the emulated control surface
+  void (*fn)(void) = atomic_exchange(&hooks_call, NULL);
+  if( fn )
+    fn();
+}
 
-  // TASK_MIDI_Hooks()
+void EMU_TickMIDIHooks(void)
+{
   MIOS32_MIDI_Periodic_mS();
   MIOS32_MIDI_Receive_Handler(APP_MIDI_NotifyPackage);
-
-  // ../mios32/tasks.c: TASK_MIDI()
-  SEQ_TASK_MIDI();
-
-  EMU_RTOS_RTTaskEnd();
 }
 
 
@@ -211,7 +246,15 @@ void EMU_TickLowPrio(void)
 void EMU_Tick1mS(void)
 {
   EMU_TIMER_Advance(1000); // timers in manual mode
-  EMU_TickRT();
+  // same order as the threads: tick hook, hooks, MIDI task
+  EMU_RTOS_RTTaskBegin();
+  tick_hook();
+  EMU_RTOS_RTTaskEnd();
+  EMU_TickHooks();
+  EMU_TickMIDIHooks();
+  EMU_RTOS_RTTaskBegin();
+  SEQ_TASK_MIDI();
+  EMU_RTOS_RTTaskEnd();
   EMU_TickPeriod1mS();
   EMU_TickLowPrio();
 }
@@ -269,6 +312,44 @@ static void *rt_thread_func(void *arg)
   }
 
   return NULL;
+}
+
+// TASK_Hooks/TASK_MIDI_Hooks of main.c: vTaskDelayUntil() with 1 mS,
+// skips the gap after more than 5 mS
+static void *hooks_thread_func(void *arg)
+{
+  void (*tick)(void) = (void (*)(void))arg;
+  struct timespec next, now;
+
+  clock_gettime(CLOCK_MONOTONIC, &next);
+  while( tasks_running ) {
+    timespec_add_ns(&next, NSEC_PER_MS);
+    while( clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR );
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    if( timespec_diff_us(&now, &next) > 5000 )
+      next = now;
+    tick();
+  }
+
+  return NULL;
+}
+
+// SCHED_FIFO with the given priority if permitted, otherwise normal priority
+static int thread_create_prio(pthread_t *t, void *(*fn)(void *), void *arg, int prio)
+{
+  pthread_attr_t attr;
+  struct sched_param param;
+  pthread_attr_init(&attr);
+  pthread_attr_setinheritsched(&attr, PTHREAD_EXPLICIT_SCHED);
+  pthread_attr_setschedpolicy(&attr, SCHED_FIFO);
+  memset(&param, 0, sizeof(param));
+  param.sched_priority = prio;
+  pthread_attr_setschedparam(&attr, &param);
+  int err = pthread_create(t, &attr, fn, arg);
+  pthread_attr_destroy(&attr);
+  if( err != 0 )
+    err = pthread_create(t, NULL, fn, arg);
+  return err;
 }
 
 static void *period1ms_thread_func(void *arg)
@@ -363,6 +444,17 @@ s32 EMU_TasksStart(void)
     return -1;
   }
 
+  // below the RT thread (40), like prio +3 below the MIDI task
+  if( thread_create_prio(&hooks_thread, hooks_thread_func, (void *)EMU_TickHooks, 35) != 0 ||
+      thread_create_prio(&midi_hooks_thread, hooks_thread_func, (void *)EMU_TickMIDIHooks, 35) != 0 ) {
+    tasks_running = 0;
+    pthread_join(rt_thread, NULL);
+    pthread_join(period1ms_thread, NULL);
+    pthread_join(lowprio_thread, NULL);
+    return -1; // (a started hooks thread is left running: the program exits)
+  }
+  hooks_threads_started = 1;
+
   return 0;
 }
 
@@ -375,6 +467,11 @@ void EMU_TasksStop(void)
   pthread_join(rt_thread, NULL);
   pthread_join(period1ms_thread, NULL);
   pthread_join(lowprio_thread, NULL);
+  if( hooks_threads_started ) {
+    pthread_join(hooks_thread, NULL);
+    pthread_join(midi_hooks_thread, NULL);
+    hooks_threads_started = 0;
+  }
 }
 
 // prints the statistics of the interval since the last call

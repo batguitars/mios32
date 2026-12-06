@@ -169,7 +169,11 @@ Self-tests ("make check"):
      second with mixer map coupling and load time logging (both send MIDI
      from within a critical section), and a MIDI file played in parallel
      (its player reads from the SD Card in the MIDI task, with MIDI OUT
-     taken); a watchdog fails on a deadlock
+     taken); a watchdog fails on a deadlock. Then with a slow SD Card
+     (EMU_SD_DELAY_US, also usable for manual tests): pattern loads must not
+     stop the sequencer clock (no lost ticks), and pattern saves from the
+     button handler context must not stop the MIDI output (min. 90% of the
+     ticks, max. 250 mS between two MIDI clocks: room for host delays)
   7. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
      uses keyboard shortcuts (incl. key + mouse on the same button, Shift
      for FAST) with synthetic SDL events while the real threads run; again
@@ -184,12 +188,12 @@ Files:
                     which the firmware Makefile uses as well
   mios32_config.h   MIOS32 configuration (32 SRs: 1..16 front panel, rest for BLM/TPD)
   emu/emu_main.c    command line, interactive mode, self-tests
-  emu/emu_tasks.c   boot sequence, RT / Period1mS / low priority threads
+  emu/emu_tasks.c   boot sequence, RT / hooks / Period1mS / low priority threads
                     (mapped by the task priorities of main.c/tasks.c)
   emu/emu_timer.c   MIOS32_TIMER (BPM clock) as threads with absolute deadlines
   emu/emu_rtos.c    FreeRTOS/IRQ/mutex replacements (recursive pthread mutexes)
   emu/emu_srio.c    emulated SRIO chain
-  emu/emu_input.c   buttons -> DIN chain, encoder increments -> RT thread
+  emu/emu_input.c   buttons -> DIN chain, encoder increments -> hooks thread
   emu/emu_panel.c   SDL2 front panel (redraws only on changes)
   emu/emu_matrix.c  virtual 16x4 BLM, TPD and BPM display on the SRIO chain
   emu/emu_midi.c    ALSA sequencer ports, debug output, terminal input

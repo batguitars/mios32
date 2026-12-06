@@ -11,7 +11,7 @@
  *
  * Encoders are not emulated at the pin level (DETENTED2 decoding would add
  * nothing). Increments are accumulated here and handed to
- * APP_ENC_NotifyChange() by EMU_INPUT_RTHook() in the RT thread, at the
+ * APP_ENC_NotifyChange() by EMU_INPUT_Hook() in the hooks thread, at the
  * place where MIOS32_ENC_Handler() delivers them on the target; this keeps
  * all UI callbacks in the thread that handles them on the hardware.
  *
@@ -65,8 +65,8 @@ s32 EMU_INPUT_EncoderAdd(u32 encoder, s32 incrementer)
   return 0;
 }
 
-// RT thread, after MIOS32_ENC_Handler()
-void EMU_INPUT_RTHook(void)
+// hooks thread (TASK_Hooks), after MIOS32_ENC_Handler()
+void EMU_INPUT_Hook(void)
 {
   for(int i=0; i<NUM_ENCODERS; ++i) {
     int inc = atomic_exchange(&enc_acc[i], 0);

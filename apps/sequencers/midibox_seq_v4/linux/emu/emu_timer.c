@@ -7,8 +7,9 @@
  * with every BPM change).
  *
  * Here each initialised timer gets a thread with absolute deadlines. The
- * callback runs with MIOS32_IRQ_Disable() taken, so that it can't overlap
- * with critical sections of the tasks (like an interrupt). After short
+ * callback runs in "ISR context" (emu_rtos.c): like the interrupt above the
+ * RTOS priority, it runs during critical sections of the tasks, but not
+ * while a task has disabled the IRQs (MIOS32_IRQ_Disable()). After short
  * delays the thread catches up (the number of clock ticks per second stays
  * correct), after more than 20 mS it resynchronises.
  *
@@ -73,9 +74,9 @@ static void *timer_thread(void *arg)
     }
 
     if( (cb = atomic_load(&t->callback)) != NULL ) {
-      MIOS32_IRQ_Disable();
+      EMU_RTOS_ISRBegin();
       cb();
-      MIOS32_IRQ_Enable();
+      EMU_RTOS_ISREnd();
     }
   }
 
@@ -172,9 +173,9 @@ void EMU_TIMER_Advance(u32 us)
     t->manual_acc_us += us;
     while( (cb = atomic_load(&t->callback)) != NULL && t->manual_acc_us >= atomic_load(&t->period_us) ) {
       t->manual_acc_us -= atomic_load(&t->period_us);
-      MIOS32_IRQ_Disable();
+      EMU_RTOS_ISRBegin();
       cb();
-      MIOS32_IRQ_Enable();
+      EMU_RTOS_ISREnd();
     }
   }
 }

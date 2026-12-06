@@ -1241,6 +1241,16 @@ static void stress_check_session(void)
 // MIDI file played in parallel (looped), so the MIDI task reads from the SD
 // Card (prefetch every 50 mS, with MIDI OUT taken) while pattern changes
 // load from it
+// slow SD Card phases: pattern loads with a very slow card (the critical
+// section of SEQ_PATTERN_Handler() takes longer than the timer resync limit),
+// then saves with a card like the virtiofs share (~1500 file accesses)
+#define STRESS_LOAD_SD_DELAY_US 5000
+#define STRESS_SAVE_SD_DELAY_US 300
+// limits with room for host delays (VM: pauses of 20..50 mS); the bugs these
+// phases catch: ~14% of the ticks, and a gap as long as the save (~500 mS)
+#define STRESS_MIN_TICKS_PERCENT 90
+#define STRESS_MAX_CLOCK_GAP_US 250000
+
 #define STRESS_MIDI_FILE "STRESSMF.MID"
 #define STRESS_MIDI_PORT UART3 // OUT4: not used by the test session
 static int stress_midi_file_ok;
@@ -1300,6 +1310,23 @@ static void stress_stop_midi_file(void)
   atomic_store(&stress_ui_done, 1);
 }
 
+// Save button while playing: executed in the context of TASK_Hooks (the
+// button handlers), stores the pattern of group 1 (into its own slot)
+static _Atomic int stress_saves, stress_save_errors;
+static _Atomic long stress_save_max_us;
+static void stress_save_pattern(void)
+{
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  if( SEQ_PATTERN_Save(0, seq_pattern[0]) < 0 )
+    atomic_fetch_add(&stress_save_errors, 1);
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_nsec - t0.tv_nsec) / 1000;
+  if( us > atomic_load(&stress_save_max_us) )
+    atomic_store(&stress_save_max_us, us);
+  atomic_fetch_add(&stress_saves, 1);
+}
+
 // executes fn in the Period1mS task and waits until it has been done
 // (max. 10 s); returns 0 on timeout
 static int stress_ui_call(void (*fn)(void))
@@ -1343,6 +1370,14 @@ static int stress_test(double seconds, const char *sd_dir)
     pthread_t wd;
     pthread_create(&wd, NULL, stress_watchdog, NULL);
 
+    // phase 1: normal; phase 2: very slow SD Card (pattern loads); phase 3:
+    // slow SD Card and the pattern is saved every second (Save button)
+    double load_start = seconds * 0.4, save_start = seconds * 0.7;
+    int phase = 1;
+    u32 slow_tick0 = 0, slow_resyncs0 = 0, slow_ticks = 0, slow_resyncs = 0;
+    double slow_dt = 0;
+    struct timespec slow_t0 = { 0 }, last_save = { 0 };
+
     clock_gettime(CLOCK_MONOTONIC, &t0);
     do {
       // one request at a time, executed by the Period1mS task like a button press
@@ -1351,7 +1386,31 @@ static int stress_test(double seconds, const char *sd_dir)
       struct timespec w = { 0, 50*1000*1000 };
       nanosleep(&w, NULL);
       clock_gettime(CLOCK_MONOTONIC, &now);
+      double t = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
+      if( phase == 1 && t >= load_start ) {
+        phase = 2;
+        EMU_SD_DelaySet(STRESS_LOAD_SD_DELAY_US);
+        slow_tick0 = SEQ_BPM_TickGet();
+        slow_resyncs0 = EMU_TIMER_ResyncsGet();
+        slow_t0 = now;
+      }
+      if( phase == 2 && t >= save_start ) {
+        phase = 3;
+        slow_dt = (now.tv_sec - slow_t0.tv_sec) + (now.tv_nsec - slow_t0.tv_nsec) / 1e9;
+        slow_ticks = SEQ_BPM_TickGet() - slow_tick0;
+        slow_resyncs = EMU_TIMER_ResyncsGet() - slow_resyncs0;
+        EMU_SD_DelaySet(STRESS_SAVE_SD_DELAY_US);
+        EMU_MIDI_ClockGapMaxGet(1);
+      }
+      if( phase == 3 && !EMU_TasksHooksCallPending() &&
+          (now.tv_sec - last_save.tv_sec) + (now.tv_nsec - last_save.tv_nsec) / 1e9 >= 1.0 ) {
+        EMU_TasksCallInHooks(stress_save_pattern);
+        last_save = now;
+      }
     } while( (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9 < seconds );
+
+    long clock_gap_us = EMU_MIDI_ClockGapMaxGet(0);
+    EMU_SD_DelaySet(0);
 
     atomic_store(&stress_done, 1);
     pthread_join(wd, NULL);
@@ -1366,6 +1425,23 @@ static int stress_test(double seconds, const char *sd_dir)
 
     printf("ok  : %u pattern change requests in %.0f s while playing, no deadlock (tick %u)\n",
            (unsigned)atomic_load(&stress_changes), seconds, (unsigned)SEQ_BPM_TickGet());
+
+    // slow SD Card: pattern loads (in a critical section) must not stop the
+    // sequencer clock (on the target the BPM timer interrupt isn't masked by
+    // critical sections), saves (button handler) must not stop MIDI output
+    // (on the target the MIDI task preempts the button handlers)
+    double expected = slow_dt * SEQ_BPM_Get() / 60.0 * SEQ_BPM_PPQN_Get();
+    int ticks_ok = expected > 0 && slow_ticks >= expected * STRESS_MIN_TICKS_PERCENT / 100.0;
+    printf("%s: pattern loads from a slow SD Card (%d uS per access), %.1f s: %u of %.0f sequencer ticks (min. %d%%), %u timer resyncs\n",
+           ticks_ok ? "ok  " : "FAIL", STRESS_LOAD_SD_DELAY_US, slow_dt, (unsigned)slow_ticks, expected, STRESS_MIN_TICKS_PERCENT, (unsigned)slow_resyncs);
+    int saves = atomic_load(&stress_saves);
+    int saves_ok = saves > 0 && !atomic_load(&stress_save_errors);
+    int gap_ok = clock_gap_us > 0 && clock_gap_us <= STRESS_MAX_CLOCK_GAP_US;
+    printf("%s: %d pattern saves while playing (%d uS per access, %d failed, longest %ld mS), longest gap between MIDI clocks %ld mS (max. %d)\n",
+           (saves_ok && gap_ok) ? "ok  " : "FAIL", saves, STRESS_SAVE_SD_DELAY_US, atomic_load(&stress_save_errors),
+           atomic_load(&stress_save_max_us) / 1000, clock_gap_us / 1000, STRESS_MAX_CLOCK_GAP_US / 1000);
+    if( !ticks_ok || !saves_ok || !gap_ok )
+      status = 1;
     if( !status )
       printf("STRESS TEST PASSED\n");
   }

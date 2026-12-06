@@ -59,12 +59,47 @@ static int debug_output_enabled = 1;
 static atomic_uint tx_note_on_ctr, tx_clock_ctr;
 static atomic_uint tx_port_note_on_ctr[NUM_PORTS]; // per port (index as seq_port[])
 
+// longest time between two sent MIDI clocks (any port), for the stress test
+static pthread_mutex_t clock_gap_mutex = PTHREAD_MUTEX_INITIALIZER;
+static struct timespec last_clock_time;
+static long clock_gap_max_us;
+
+static void clock_gap_update(void)
+{
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  pthread_mutex_lock(&clock_gap_mutex);
+  if( last_clock_time.tv_sec || last_clock_time.tv_nsec ) {
+    long us = (now.tv_sec - last_clock_time.tv_sec) * 1000000L + (now.tv_nsec - last_clock_time.tv_nsec) / 1000;
+    if( us > clock_gap_max_us )
+      clock_gap_max_us = us;
+  }
+  last_clock_time = now;
+  pthread_mutex_unlock(&clock_gap_mutex);
+}
+
+// returns the longest gap in uS since the last reset, and optionally resets
+// the measurement (the next clock starts it again)
+long EMU_MIDI_ClockGapMaxGet(int reset)
+{
+  pthread_mutex_lock(&clock_gap_mutex);
+  long us = clock_gap_max_us;
+  if( reset ) {
+    clock_gap_max_us = 0;
+    last_clock_time.tv_sec = last_clock_time.tv_nsec = 0;
+  }
+  pthread_mutex_unlock(&clock_gap_mutex);
+  return us;
+}
+
 static void tx_stats(int port_ix, const u8 *buffer, int len)
 {
   // running status may be used on UARTs - only status bytes are counted
   for(int i=0; i<len; ++i) {
-    if( buffer[i] == 0xf8 )
+    if( buffer[i] == 0xf8 ) {
       ++tx_clock_ctr;
+      clock_gap_update();
+    }
     else if( (buffer[i] & 0xf0) == 0x90 && i+2 < len && buffer[i+2] ) {
       ++tx_note_on_ctr;
       if( port_ix >= 0 && port_ix < NUM_PORTS )

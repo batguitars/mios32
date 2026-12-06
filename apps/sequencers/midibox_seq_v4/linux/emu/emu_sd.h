@@ -40,6 +40,7 @@ extern int EMU_SD_SpaceGet(unsigned long long *total_bytes, unsigned long long *
 
 // emu_sd_fatfs.c: number of read buffers (for the self-test)
 extern int EMU_SD_ReadBuffersGet(void);
+extern void EMU_SD_DelaySet(long us);
 
 // emu_sd_keep.c: keeps the settings of MBSEQ_GC.V4 which the emulation can't use
 extern void EMU_SD_KeepBeforeTruncate(const char *sd_path, const char *host_path);
