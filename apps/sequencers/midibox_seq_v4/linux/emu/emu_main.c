@@ -454,6 +454,35 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
         printf("%s: read %d other files, then loaded pattern A2 from bank 1 (status %d)\n",
                ok ? "ok  " : "FAIL", read_ok, (int)pstatus);
         failed |= !ok;
+
+        // save a change and load the pattern again: the SD emulation's read
+        // buffer must not return the old file content. Peeking the name
+        // first leaves the start of the pattern (with track 1) in the
+        // buffer when the file is written. Then the original step is saved
+        // back (the card ends up unchanged)
+        if( pstatus >= 0 ) {
+          int g0 = SEQ_TRG_GateGet(0, 5, 0) ? 1 : 0;
+          s32 st[4];
+          int g_saved, g_restored;
+          char pname[21];
+          MUTEX_SDCARD_TAKE;
+          SEQ_FILE_B_PatternPeekName(0, 1, 1, pname);
+          SEQ_TRG_GateSet(0, 5, 0, !g0);
+          st[0] = SEQ_FILE_B_PatternWrite(seq_file_session_name, 0, 1, 0, 0);
+          SEQ_TRG_GateSet(0, 5, 0, g0); // only in memory
+          st[1] = SEQ_FILE_B_PatternRead(0, 1, 0, 0);
+          g_saved = SEQ_TRG_GateGet(0, 5, 0) ? 1 : 0;
+          SEQ_TRG_GateSet(0, 5, 0, g0);
+          SEQ_FILE_B_PatternPeekName(0, 1, 1, pname);
+          st[2] = SEQ_FILE_B_PatternWrite(seq_file_session_name, 0, 1, 0, 0);
+          st[3] = SEQ_FILE_B_PatternRead(0, 1, 0, 0);
+          g_restored = SEQ_TRG_GateGet(0, 5, 0) ? 1 : 0;
+          MUTEX_SDCARD_GIVE;
+          ok = st[0] >= 0 && st[1] >= 0 && st[2] >= 0 && st[3] >= 0 && g_saved == !g0 && g_restored == g0;
+          printf("%s: pattern A2 saved with track 1 step 6 changed, loaded again: gate %d -> %d, restored %d (status %d %d %d %d)\n",
+                 ok ? "ok  " : "FAIL", g0, g_saved, g_restored, (int)st[0], (int)st[1], (int)st[2], (int)st[3]);
+          failed |= !ok;
+        }
         for(int i=0; i<n_files; ++i) {
           snprintf(host, sizeof(host), "%s/F%03d.TXT", dir, i);
           unlink(host);

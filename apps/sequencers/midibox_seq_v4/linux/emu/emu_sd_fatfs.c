@@ -13,6 +13,12 @@
  *    and the position is taken from FIL.fptr, as FILE_ReadReOpen() expects.
  *    Handles are recycled least-recently-used; a stale FIL is detected via a
  *    generation counter and gets FR_INVALID_OBJECT instead of another file.
+ *  - reads are served from a 4 kB block buffer per handle (the firmware
+ *    reads its text files byte by byte: opening the host file for each
+ *    byte took 0.3 ms on a network share, 5.7 s for MBSEQ_HW.V4). Like the
+ *    sector buffer of FatFs; dropped when the emulation writes, truncates
+ *    or deletes the file, and when it is opened again after a change on
+ *    the host (size or modification time).
  *  - FA_CREATE_ALWAYS truncates, FA_CREATE_NEW fails on existing files,
  *    f_read() at EOF returns FR_OK with 0 bytes, end of f_readdir() is
  *    signalled with an empty name (all as FatFs does)
@@ -45,12 +51,21 @@
 #define MIN_HANDLES 256
 #define MAX_HANDLES 0xffff
 
+#define READ_BLOCK 4096
+
 typedef struct {
   char *path;
   u8 in_use;
   u8 writable;
   u16 gen;
   unsigned long last_use;
+  // read buffer (NULL: empty): buf_len bytes of the file from buf_pos on,
+  // valid for the file with this size and modification time
+  u8 *buf;
+  DWORD buf_pos;
+  UINT buf_len;
+  off_t st_size;
+  struct timespec st_mtim;
 } emu_handle_t;
 
 static emu_handle_t *handles;   // only accessed with handle_mutex taken
@@ -88,6 +103,8 @@ static int handle_get(FIL *fp, char *path, int *writable)
 
   return status;
 }
+
+static void buf_drop(emu_handle_t *h);
 
 // returns the index (and generation in *gen), or -1 if out of memory
 static int handle_alloc(const char *path, int writable, u16 *gen)
@@ -139,6 +156,7 @@ static int handle_alloc(const char *path, int writable, u16 *gen)
         return -1;
       }
       ++handles[ix].gen; // invalidates FILs which still refer to the previous file
+      buf_drop(&handles[ix]);
       free(handles[ix].path);
       handles[ix].path = p;
       handles[ix].writable = writable;
@@ -153,12 +171,79 @@ static int handle_alloc(const char *path, int writable, u16 *gen)
   return ix;
 }
 
+static void buf_drop(emu_handle_t *h) // handle_mutex taken
+{
+  free(h->buf);
+  h->buf = NULL;
+  h->buf_len = 0;
+}
+
 static void handle_free(int ix)
 {
   pthread_mutex_lock(&handle_mutex);
   handles[ix].in_use = 0;
   ++handles[ix].gen;
+  buf_drop(&handles[ix]);
   pthread_mutex_unlock(&handle_mutex);
+}
+
+// the emulation changes the file: drop the read buffers of all its handles
+static void buf_invalidate_path(const char *path)
+{
+  pthread_mutex_lock(&handle_mutex);
+  for(int i=0; i<num_handles; ++i)
+    if( handles[i].buf && handles[i].path && strcmp(handles[i].path, path) == 0 )
+      buf_drop(&handles[i]);
+  pthread_mutex_unlock(&handle_mutex);
+}
+
+// on f_open(): drop the read buffer if the file has changed on the host
+static void buf_check_stat(int ix, const struct stat *st)
+{
+  pthread_mutex_lock(&handle_mutex);
+  emu_handle_t *h = &handles[ix];
+  if( h->buf && (h->st_size != st->st_size ||
+                 h->st_mtim.tv_sec != st->st_mtim.tv_sec || h->st_mtim.tv_nsec != st->st_mtim.tv_nsec) )
+    buf_drop(h);
+  h->st_size = st->st_size;
+  h->st_mtim = st->st_mtim;
+  pthread_mutex_unlock(&handle_mutex);
+}
+
+// copies from the read buffer if [pos, pos+len) is in it; returns 1 if so
+static int buf_read(int ix, u16 gen, DWORD pos, void *dst, UINT len)
+{
+  int ok = 0;
+  pthread_mutex_lock(&handle_mutex);
+  emu_handle_t *h = &handles[ix];
+  if( h->in_use && h->gen == gen && h->buf && pos >= h->buf_pos && pos - h->buf_pos <= h->buf_len &&
+      len <= h->buf_len - (pos - h->buf_pos) ) {
+    memcpy(dst, h->buf + (pos - h->buf_pos), len);
+    h->last_use = ++handle_use_ctr;
+    ok = 1;
+  }
+  pthread_mutex_unlock(&handle_mutex);
+  return ok;
+}
+
+// stores a block read from the host (unless the handle changed meanwhile)
+static void buf_store(int ix, u16 gen, DWORD pos, const u8 *data, UINT len)
+{
+  u8 *b = malloc(READ_BLOCK);
+  if( !b )
+    return;
+  memcpy(b, data, len);
+  pthread_mutex_lock(&handle_mutex);
+  emu_handle_t *h = &handles[ix];
+  if( h->in_use && h->gen == gen ) {
+    buf_drop(h);
+    h->buf = b;
+    h->buf_pos = pos;
+    h->buf_len = len;
+    b = NULL;
+  }
+  pthread_mutex_unlock(&handle_mutex);
+  free(b);
 }
 
 
@@ -252,6 +337,7 @@ FRESULT f_open(FIL *fp, const XCHAR *path, BYTE mode)
     if( (mode & (FA_CREATE_NEW | FA_CREATE_ALWAYS)) ) {
       if( exists )
         EMU_SD_KeepBeforeTruncate(path, host_path);
+      buf_invalidate_path(host_path);
       if( (f = fopen(host_path, "w")) == NULL ) // create or truncate
         return errno_to_fresult(errno);
       fclose(f);
@@ -284,6 +370,7 @@ FRESULT f_open(FIL *fp, const XCHAR *path, BYTE mode)
   fp->fptr = 0;
   fp->fsize = (DWORD)st.st_size;
   handle_store(fp, ix, gen);
+  buf_check_stat(ix, &st);
 
   return FR_OK;
 }
@@ -297,10 +384,19 @@ FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br)
   size_t n;
 
   *br = 0;
-  if( handle_get(fp, host_path, &writable) < 0 )
+  int ix = handle_get(fp, host_path, &writable);
+  if( ix < 0 )
     return FR_INVALID_OBJECT;
   if( !(fp->flag & FA_READ) )
     return FR_DENIED;
+  u16 gen = (u16)((uintptr_t)fp->dir_ptr >> 16);
+
+  // small reads: from the read buffer (filled with a whole block)
+  if( btr <= READ_BLOCK && buf_read(ix, gen, fp->fptr, buff, btr) ) {
+    fp->fptr += (DWORD)btr;
+    *br = btr;
+    return FR_OK;
+  }
 
   if( (f = fopen(host_path, "rb")) == NULL )
     return errno_to_fresult(errno);
@@ -308,12 +404,25 @@ FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br)
     fclose(f);
     return FR_DISK_ERR;
   }
-  n = fread(buff, 1, btr, f);
-  if( n < btr && ferror(f) ) {
+  if( btr < READ_BLOCK ) {
+    u8 block[READ_BLOCK];
+    size_t got = fread(block, 1, READ_BLOCK, f);
+    if( got < READ_BLOCK && ferror(f) ) {
+      fclose(f);
+      return FR_DISK_ERR;
+    }
     fclose(f);
-    return FR_DISK_ERR;
+    buf_store(ix, gen, fp->fptr, block, (UINT)got);
+    n = (got < btr) ? got : btr; // less at the end of the file
+    memcpy(buff, block, n);
+  } else {
+    n = fread(buff, 1, btr, f);
+    if( n < btr && ferror(f) ) {
+      fclose(f);
+      return FR_DISK_ERR;
+    }
+    fclose(f);
   }
-  fclose(f);
 
   fp->fptr += (DWORD)n;
   *br = (UINT)n;
@@ -334,6 +443,7 @@ FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw)
   if( !(fp->flag & FA_WRITE) || !writable )
     return FR_DENIED;
 
+  buf_invalidate_path(host_path);
   if( (f = fopen(host_path, "r+b")) == NULL )
     return errno_to_fresult(errno);
   if( fseek(f, (long)fp->fptr, SEEK_SET) < 0 ) {
@@ -367,6 +477,7 @@ FRESULT f_lseek(FIL *fp, DWORD ofs)
     if( !(fp->flag & FA_WRITE) ) {
       ofs = fp->fsize; // like FatFs: clipped in read mode
     } else {
+      buf_invalidate_path(host_path);
       if( truncate(host_path, (off_t)ofs) < 0 ) // FatFs extends the file
         return errno_to_fresult(errno);
       fp->fsize = ofs;
@@ -397,8 +508,10 @@ FRESULT f_close(FIL *fp)
   handle_free(ix);
   fp->dir_ptr = NULL;
   fp->fs = NULL;
-  if( writable )
-    EMU_SD_KeepAfterClose(host_path);
+  if( writable ) {
+    EMU_SD_KeepAfterClose(host_path); // may rewrite the file
+    buf_invalidate_path(host_path);
+  }
   return FR_OK;
 }
 
@@ -481,6 +594,7 @@ FRESULT f_unlink(const XCHAR *path)
     return FR_NO_FILE;
 
   // like FatFs: only files and empty directories can be removed
+  buf_invalidate_path(host_path);
   if( (S_ISDIR(st.st_mode) ? rmdir(host_path) : unlink(host_path)) < 0 )
     return errno_to_fresult(errno);
 

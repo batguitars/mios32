@@ -47,6 +47,9 @@ Run:
            Use a copy, not your real card: the emulation saves to it.
            Only one emulator can use a directory at a time
            (lock: .mbseq-emu.lock, invisible to the firmware).
+           Reads go through a 4 kB buffer per file (the firmware reads its
+           files byte by byte), so a directory on a network share loads
+           about as fast as a local one.
 
   MIDI:    ALSA client "MIDIbox SEQ V4 Emu" with ports
              USB1..USB4   = MBSEQ ports USB1..4 (USB1 is also the debug port,
@@ -125,7 +128,9 @@ Self-tests ("make check"):
   2. empty SD directory: create a session like the UI would, check the files
   3. same directory again: session must load (64 patterns in bank 1); after
      reading 300 other files a pattern must still load from the bank file
-     (the firmware keeps read files open); then play 2 seconds via the
+     (the firmware keeps read files open); a change of pattern A2 saved
+     and loaded again must arrive (read buffer of the SD emulation), the
+     original is saved back; then play 2 seconds via the
      terminal: notes (if the patterns have gates) and MIDI clocks must be sent
   4. same session with --blm --tpd --bpm: BLM LEDs = GP LEDs, each of the
      64 BLM pads toggles its own step (checks the row timing), TPD shows one position LED per track which moves while
