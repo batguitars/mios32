@@ -87,9 +87,13 @@ extern volatile u8 mios32_srio_dout[MIOS32_SRIO_NUM_DOUT_PAGES][MIOS32_SRIO_NUM_
 #define SEL_ROW_H      46
 static int sel_row_h;
 #define ROW_Y(r)       (GP_BTN_Y + BTN_H + 64 + sel_row_h + (r)*58)
+// 4th button row (EXTRA_ROW: Loop, Record, Live, ... of the MIDIphy and Wilba
+// configs): only shown if one of its buttons/LEDs is connected
+#define EXTRA_ROW      3
+static int extra_row;                 // 1 if shown
 
 #define PANEL_W        (2*MARGIN_X + 2*LCD_W + LCD_GAP)
-#define PANEL_BASE_H   (ROW_Y(3) + 16)
+#define PANEL_BASE_H   (ROW_Y(3 + extra_row) + 16)
 
 // virtual BLM/TPD section below the panel
 #define EXT_Y          (PANEL_BASE_H + 30)
@@ -194,6 +198,15 @@ static panel_button_t buttons[] = {
   B("Pause",  pause,    &seq_hwcfg_led.pause,   12, 2),
   B("Play",   play,     &seq_hwcfg_led.play,    13, 2),
   B("Down",   down,     &seq_hwcfg_led.down,    14, 2),
+  // row 3 (EXTRA_ROW, only shown if connected)
+  B("Phrase", phrase,   &seq_hwcfg_led.phrase,   4, 3),
+  B("InsSel", ins_sel,  &seq_hwcfg_led.ins_sel,  5, 3),
+  B("Move",   move,     &seq_hwcfg_led.move,     6, 3),
+  B("Scroll", scroll,   &seq_hwcfg_led.scroll,   7, 3),
+  B("Loop",   loop,     &seq_hwcfg_led.loop,     9, 3),
+  B("Record", record,   &seq_hwcfg_led.record,  10, 3),
+  B("Live",   live,     &seq_hwcfg_led.live,    11, 3),
+  B("SaveAll",save_all, NULL,                   13, 3),
 };
 #define NUM_BUTTONS ((int)(sizeof(buttons)/sizeof(buttons[0])))
 
@@ -389,6 +402,20 @@ static int sel_row_wanted(void)
   return 0;
 }
 
+// extra button row: if one of its buttons or LEDs is connected (or all
+// buttons are shown, --show-unconnected)
+static int led_get(u16 pin);
+static int extra_row_wanted(void)
+{
+  if( show_unconnected )
+    return 1;
+  for(int i=0; i<NUM_BUTTONS; ++i)
+    if( buttons[i].row == EXTRA_ROW &&
+        (EMU_INPUT_ButtonAvailable(*buttons[i].din) || (buttons[i].led && led_get(*buttons[i].led) >= 0)) )
+      return 1;
+  return 0;
+}
+
 static void layout(void)
 {
   for(int i=0; i<NUM_BUTTONS; ++i) {
@@ -523,6 +550,9 @@ static void draw_button(panel_button_t *b)
 {
   int available = button_available(b);
   int down = b->pressed || b->latched;
+
+  if( b->row == EXTRA_ROW && !extra_row )
+    return; // row not shown
 
   // LED above the button (also if only the LED is wired)
   if( b->led )
@@ -795,13 +825,16 @@ void EMU_PANEL_Render(void)
   // (normally the window has the right size from the beginning: it is
   // created after MBSEQ_HW.V4 has been read, see emu_main.c)
   // the same for the selection row (if MBSEQ_HW.V4 changes it later)
+  // and the extra button row
   int want_sel = sel_row_wanted();
-  if( want_sel != sel_row_h && panel_idle() ) { // layout() resets the button states
-    int new_h = panel_h + want_sel - sel_row_h;
+  int want_extra = extra_row_wanted();
+  if( (want_sel != sel_row_h || want_extra != extra_row) && panel_idle() ) { // layout() resets the button states
+    int new_h = panel_h + (want_sel - sel_row_h) + (want_extra - extra_row) * (ROW_Y(1) - ROW_Y(0));
     int w, h;
     SDL_GetWindowSize(window, &w, &h);
     SDL_SetWindowSize(window, w, (int)((float)h * new_h / panel_h + 0.5f));
     sel_row_h = want_sel;
+    extra_row = want_extra;
     layout();
     panel_h = new_h;
     SDL_RenderSetLogicalSize(renderer, PANEL_W, panel_h);
@@ -1084,7 +1117,7 @@ static panel_button_t *button_at(int x, int y)
     if( SDL_PointInRect(&p, &gp_buttons[i].rect) )
       return &gp_buttons[i];
   for(int i=0; i<NUM_BUTTONS; ++i)
-    if( SDL_PointInRect(&p, &buttons[i].rect) )
+    if( (buttons[i].row != EXTRA_ROW || extra_row) && SDL_PointInRect(&p, &buttons[i].rect) )
       return &buttons[i];
   for(int i=0; i<16 && sel_row_h; ++i)
     if( SDL_PointInRect(&p, &sel_buttons[i].rect) )
@@ -1305,6 +1338,7 @@ s32 EMU_PANEL_Init(int scale)
     scale = 1;
 
   sel_row_h = sel_row_wanted();
+  extra_row = extra_row_wanted();
   layout();
   panel_h = PANEL_BASE_H;
   if( EMU_MATRIX_Forced() || EMU_MATRIX_Configured() )

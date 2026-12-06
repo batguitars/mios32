@@ -71,6 +71,12 @@ Run:
            MIDIphy), 16 "Sel" buttons appear below the GP buttons; with
            BLM8X8_DOUT_GP_MAPPING 3 with their dual colour LEDs (what they
            select depends on the view: Track Sel, Mute, Par/Trg Sel, ...).
+           Extra button row: Phrase, Ins Sel, Move, Scroll, Loop, Record,
+           Live and Save All (MIDIphy and Wilba configs) appear in a 4th
+           row if one of them is connected. Encoder push buttons
+           (BUTTON_ENC1..16, ENC_DATAWHEEL of MIDIphy) aren't emulated:
+           in the firmware they only make the encoders fast while held,
+           which Shift + mouse wheel/drag does as well.
 
   Keys:    (hold the panel button while pressed; F12 or ? shows this list)
              Space          Play / Stop        Esc     Exit
@@ -139,7 +145,8 @@ Self-tests ("make check"):
      uses keyboard shortcuts (incl. key + mouse on the same button, Shift
      for FAST) with synthetic SDL events while the real threads run; again
      with the Wilba and the MIDIphy configuration of test 5 (MIDIphy:
-     TrkSel + click on Sel3 selects track 3)
+     TrkSel + click on Sel3 selects track 3; both: a click on Live toggles
+     the live forwarding and its LED)
   Tests 1-5 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:

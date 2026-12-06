@@ -37,6 +37,7 @@
 #include "seq_pattern.h"
 #include "seq_blm8x8.h"
 #include "seq_trg.h"
+#include "seq_record.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -611,6 +612,7 @@ static int panel_test_step(double t)
   static float bpm0;
   static double t_mark;
   static int fast0, fast1;
+  static int live0;
   static u16 blm_row0;
 
   switch( step ) {
@@ -783,8 +785,11 @@ static int panel_test_step(double t)
       // selection row (DIRECT_TRACK buttons, e.g. MIDIphy): TrkSel switches
       // it to the tracks view, then a click on Sel3 selects track 3
       if( !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.direct_track[2]) ||
-          !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.track_sel) )
-        return 0;
+          !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.track_sel) ) {
+        step = 31; // continue with the extra button row
+        t_mark = t;
+        break;
+      }
       EMU_PANEL_TestEventPush("TrkSel", 0, 0, 1);
       t_mark = t;
     }
@@ -801,8 +806,40 @@ static int panel_test_step(double t)
       int ok = ui_selected_tracks == 0x0004 && led_ok;
       printf("%s: click on TrkSel, Sel3 -> selected tracks %04x, LED 3 red (%s)\n", ok ? "ok  " : "FAIL",
              ui_selected_tracks, led_ok ? "yes" : "no");
-      return ok ? 0 : -1;
+      if( !ok )
+        return -1;
+      t_mark = t;
     }
+    break;
+
+  // extra button row (MIDIphy, Wilba configs): Live toggles the live
+  // forwarding and its LED
+  case 32:
+    if( !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.live) )
+      return 0;
+    live0 = seq_record_options.FWD_MIDI;
+    EMU_PANEL_TestEventPush("Live", 0, 0, 1);
+    t_mark = t;
+    break;
+  case 33: if( t < t_mark + 0.1 ) return 1; EMU_PANEL_TestEventPush("Live", 0, 0, 0); t_mark = t; break;
+  case 34:
+    if( t < t_mark + 0.3 ) return 1;
+    {
+      int live1 = seq_record_options.FWD_MIDI;
+      int led = led_pin_get(seq_hwcfg_led.live);
+      int ok = live1 != live0 && (led < 0 || led == live1);
+      printf("%s: click on Live -> live forwarding %d -> %d, LED %s\n", ok ? "ok  " : "FAIL",
+             live0, live1, led < 0 ? "not connected" : (led ? "on" : "off"));
+      if( !ok )
+        return -1;
+    }
+    EMU_PANEL_TestEventPush("Live", 0, 0, 1); // back
+    t_mark = t;
+    break;
+  case 35: if( t < t_mark + 0.1 ) return 1; EMU_PANEL_TestEventPush("Live", 0, 0, 0); t_mark = t; break;
+  case 36:
+    if( t < t_mark + 0.3 ) return 1;
+    return (seq_record_options.FWD_MIDI == live0) ? 0 : -1;
   }
   ++step;
   return 1;
