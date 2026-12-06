@@ -168,6 +168,9 @@ check: $(TARGET)
 	rm -rf $(BUILD)/wilba-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/wilba-sd
 	cp ../hwcfg/wilba_tpd/MBSEQ_HW.V4 $(BUILD)/wilba-sd/
 	./$(TARGET) --selftest --no-config --sd $(BUILD)/wilba-sd --blm --tpd --bpm
+	rm -rf $(BUILD)/midiphy-sd && cp -r $(BUILD)/selftest-sd $(BUILD)/midiphy-sd
+	cp ../hwcfg/midiphy_lh/MBSEQ_HW.V4 $(BUILD)/midiphy-sd/
+	./$(TARGET) --selftest --no-config --sd $(BUILD)/midiphy-sd --blm --tpd --bpm
 
 # front panel: synthetic mouse events in an invisible window, on a copy of
 # the session created by "make check"
@@ -177,6 +180,8 @@ check-gui: check
 	  --screenshot $(BUILD)/panel.bmp < /dev/null
 	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/wilba-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
 	  --screenshot $(BUILD)/panel-wilba.bmp < /dev/null
+	SDL_VIDEODRIVER=offscreen ./$(TARGET) --panel-test --no-config --sd $(BUILD)/midiphy-sd --no-midi --quiet --run-for 20 --blm --tpd --bpm \
+	  --screenshot $(BUILD)/panel-midiphy.bmp < /dev/null
 
 # installs into ~/.local by default (no root required):
 #   bin/mbseq-emu, share/applications/mbseq-emu.desktop,

@@ -471,20 +471,55 @@ int EMU_MATRIX_Blm8x8LedGet(u32 pin)
   return (atomic_load(&m8_led[blm][row]) >> col) & 1;
 }
 
-// GP LEDs on the first matrix (BLM8X8_DOUT_GP_MAPPING 1, Wilba's front panel,
-// see SEQ_UI_LED_Handler_Periodic()): returns -1 if the GP LEDs aren't
-// on a matrix, otherwise 1st colour (green) in *colour1, 2nd (red) in *colour2
-int EMU_MATRIX_GPLedGet(int gp, int *colour1, int *colour2)
+// dual colour LED on a matrix: led1 = pin of the 1st colour, led2 = 2nd colour
+static int m8_dual_led_get(int led1, int led2, int *colour1, int *colour2)
 {
-  static const u8 gp_row[8] = { 4, 5, 6, 7, 3, 2, 1, 0 }; // GP pair -> row
-  if( gp < 0 || gp >= 16 || !seq_hwcfg_blm8x8.enabled || seq_hwcfg_blm8x8.dout_gp_mapping != 1 )
-    return -1;
-  int led1 = 256 + 8*gp_row[gp/2] + ((gp & 1) ? 5 : 7);
   int v1 = EMU_MATRIX_Blm8x8LedGet(led1);
-  int v2 = EMU_MATRIX_Blm8x8LedGet(led1 - 1);
+  int v2 = EMU_MATRIX_Blm8x8LedGet(led2);
   if( v1 < 0 || v2 < 0 )
     return -1;
   *colour1 = v1;
   *colour2 = v2;
   return 0;
+}
+
+// BLM8X8_DOUT_GP_MAPPING 3 (Antilog, MIDIphy): LED k of a row of 16 is on
+// matrix A (1..8) or B (9..16), in row first_row (1..4 of the 8) or
+// first_row+4 (5..8); 1st colour on D(2*n+1), 2nd colour on D(2*n)
+static int m3_dual_led_get(int first_row, int k, int *colour1, int *colour2)
+{
+  int blm = k / 8;
+  int row = first_row + (((k % 8) >= 4) ? 4 : 0);
+  int base = 256 + 64*blm + 8*row + 2*(k % 4);
+  return m8_dual_led_get(base + 1, base, colour1, colour2);
+}
+
+// GP LEDs on a matrix (see SEQ_UI_LED_Handler_Periodic()):
+// BLM8X8_DOUT_GP_MAPPING 1 (Wilba's front panel) or 3 (Antilog, MIDIphy).
+// Returns -1 if the GP LEDs aren't on a matrix, otherwise 1st colour (green)
+// in *colour1, 2nd (red) in *colour2
+int EMU_MATRIX_GPLedGet(int gp, int *colour1, int *colour2)
+{
+  static const u8 gp_row[8] = { 4, 5, 6, 7, 3, 2, 1, 0 }; // mapping 1: GP pair -> row
+  if( gp < 0 || gp >= 16 || !seq_hwcfg_blm8x8.enabled )
+    return -1;
+  switch( seq_hwcfg_blm8x8.dout_gp_mapping ) {
+  case 1: {
+    int led1 = 256 + 8*gp_row[gp/2] + ((gp & 1) ? 5 : 7);
+    return m8_dual_led_get(led1, led1 - 1, colour1, colour2);
+  }
+  case 3:
+    return m3_dual_led_get(1, gp, colour1, colour2); // rows 2 and 6
+  }
+  return -1;
+}
+
+// LEDs of the 16 selection buttons (DIRECT_TRACK1..16) with
+// BLM8X8_DOUT_GP_MAPPING 3: like the GP LEDs, one row further
+// (rows 3 and 7). Returns -1 if there are no selection LEDs.
+int EMU_MATRIX_SelLedGet(int sel, int *colour1, int *colour2)
+{
+  if( sel < 0 || sel >= 16 || !seq_hwcfg_blm8x8.enabled || seq_hwcfg_blm8x8.dout_gp_mapping != 3 )
+    return -1;
+  return m3_dual_led_get(2, sel, colour1, colour2);
 }

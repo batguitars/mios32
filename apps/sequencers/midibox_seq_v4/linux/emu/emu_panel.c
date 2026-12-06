@@ -79,7 +79,14 @@ extern volatile u8 mios32_srio_dout[MIOS32_SRIO_NUM_DOUT_PAGES][MIOS32_SRIO_NUM_
 #define GP_ENC_Y       (LCD_Y + LCD_H + 44)
 #define GP_LED_Y       (GP_ENC_Y + ENC_R + 16)
 #define GP_BTN_Y       (GP_LED_Y + 12)
-#define ROW_Y(r)       (GP_BTN_Y + BTN_H + 64 + (r)*58)
+// selection row (DIRECT_TRACK1..16, e.g. MIDIphy) below the GP buttons:
+// only shown if connected (sel_row_h = 0 otherwise)
+#define SEL_LED_Y      (GP_BTN_Y + BTN_H + 14)
+#define SEL_BTN_Y      (SEL_LED_Y + 9)
+#define SEL_BTN_H      22
+#define SEL_ROW_H      46
+static int sel_row_h;
+#define ROW_Y(r)       (GP_BTN_Y + BTN_H + 64 + sel_row_h + (r)*58)
 
 #define PANEL_W        (2*MARGIN_X + 2*LCD_W + LCD_GAP)
 #define PANEL_BASE_H   (ROW_Y(3) + 16)
@@ -95,7 +102,7 @@ extern volatile u8 mios32_srio_dout[MIOS32_SRIO_NUM_DOUT_PAGES][MIOS32_SRIO_NUM_
 #define TEMPO_X        (TPD_X + 16*TPD_PITCH + 44)   // right of the TPD
 #define TEMPO_Y        (EXT_Y + 30 + 2*BLM_PITCH - 10) // centre line
 
-static int panel_h = PANEL_BASE_H;
+static int panel_h;                   // set by EMU_PANEL_Init()
 static int ext_visible;
 #define PANEL_H        panel_h
 
@@ -191,6 +198,7 @@ static panel_button_t buttons[] = {
 #define NUM_BUTTONS ((int)(sizeof(buttons)/sizeof(buttons[0])))
 
 static panel_button_t gp_buttons[16];
+static panel_button_t sel_buttons[16];  // DIRECT_TRACK1..16 (only if sel_row_h)
 static panel_button_t blm_cells[4*16];
 static panel_encoder_t encoders[18];
 
@@ -369,6 +377,18 @@ static int gp_led_get(u16 sr_l, u16 sr_r, int gp)
 // Layout
 /////////////////////////////////////////////////////////////////////////////
 
+// selection row: if a DIRECT_TRACK button is connected, or the selection
+// LEDs exist (BLM8X8_DOUT_GP_MAPPING 3); returns its height
+static int sel_row_wanted(void)
+{
+  for(int i=0; i<16; ++i) {
+    int g, r;
+    if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.direct_track[i]) || EMU_MATRIX_SelLedGet(i, &g, &r) == 0 )
+      return SEL_ROW_H;
+  }
+  return 0;
+}
+
 static void layout(void)
 {
   for(int i=0; i<NUM_BUTTONS; ++i) {
@@ -396,6 +416,21 @@ static void layout(void)
     b->rect.h = BTN_H;
 
     encoders[1+i] = (panel_encoder_t){ NULL, 1+i, col_x(i), GP_ENC_Y, ENC_R, 0 };
+
+    b = &sel_buttons[i];
+    static char sel_labels[16][8];
+    snprintf(sel_labels[i], sizeof(sel_labels[i]), "Sel%d", i+1);
+    memset(b, 0, sizeof(*b));
+    b->label = sel_labels[i];
+    b->din = &seq_hwcfg_button.direct_track[i];
+    b->led = NULL;
+    b->col = i;
+    b->row = -1;
+    b->gp = -1;
+    b->rect.x = col_x(i) - BTN_W/2;
+    b->rect.y = SEL_BTN_Y;
+    b->rect.w = BTN_W;
+    b->rect.h = SEL_BTN_H;
   }
 
   for(int row=0; row<4; ++row)
@@ -652,9 +687,23 @@ static void render_frame(void)
     draw_button(&gp_buttons[i]);
   }
 
+  // selection row: dual colour LEDs like the GP LEDs
+  if( sel_row_h ) {
+    for(int i=0; i<16; ++i) {
+      int g, r;
+      if( EMU_MATRIX_SelLedGet(i, &g, &r) == 0 ) {
+        int on = g || r;
+        u8 cr = r ? 255 : (on ? 0 : 255);
+        u8 cg = g ? 230 : (on ? 0 : 230);
+        draw_led(col_x(i), SEL_LED_Y, on, on ? cr : 120, on ? cg : 110, 40);
+      }
+      draw_button(&sel_buttons[i]);
+    }
+  }
+
   // separator
   color(55, 56, 62);
-  fill_rect(MARGIN_X, GP_BTN_Y + BTN_H + 26, PANEL_W - 2*MARGIN_X, 2);
+  fill_rect(MARGIN_X, GP_BTN_Y + BTN_H + 26 + sel_row_h, PANEL_W - 2*MARGIN_X, 2);
 
   for(int i=0; i<NUM_BUTTONS; ++i)
     draw_button(&buttons[i]);
@@ -677,7 +726,7 @@ static void render_frame(void)
 typedef struct {
   u8 lcd[EMU_LCD_NUM][EMU_LCD_LINES][EMU_LCD_COLUMNS][8];
   u8 dout[MIOS32_SRIO_NUM_SR];
-  u8 buttons[NUM_BUTTONS + 16];
+  u8 buttons[NUM_BUTTONS + 32];
   float enc_angle[18];
   u8 ext_visible;
   u8 blm[64];          // LED | pressed/latched
@@ -705,6 +754,8 @@ static void snapshot_take(panel_snapshot_t *snap)
     snap->buttons[i] = buttons[i].pressed | (buttons[i].latched << 1) | (button_available(&buttons[i]) << 2);
   for(int i=0; i<16; ++i)
     snap->buttons[NUM_BUTTONS+i] = gp_buttons[i].pressed | (gp_buttons[i].latched << 1) | (button_available(&gp_buttons[i]) << 2);
+  for(int i=0; i<16 && sel_row_h; ++i)
+    snap->buttons[NUM_BUTTONS+16+i] = sel_buttons[i].pressed | (sel_buttons[i].latched << 1) | (button_available(&sel_buttons[i]) << 2);
   for(int i=0; i<18; ++i)
     snap->enc_angle[i] = encoders[i].angle;
   snap->help = help_visible;
@@ -720,6 +771,18 @@ static void snapshot_take(panel_snapshot_t *snap)
   }
 }
 
+// no button pressed, latched or waiting for its release
+static int panel_idle(void)
+{
+  panel_button_t *all[4] = { buttons, gp_buttons, blm_cells, sel_buttons };
+  int num[4] = { NUM_BUTTONS, 16, 64, 16 };
+  for(int k=0; k<4; ++k)
+    for(int i=0; i<num[k]; ++i)
+      if( all[k][i].pressed || all[k][i].latched || all[k][i].release_pending )
+        return 0;
+  return mouse_button == NULL;
+}
+
 void EMU_PANEL_Render(void)
 {
   static panel_snapshot_t snap;
@@ -731,6 +794,20 @@ void EMU_PANEL_Render(void)
   // (after MBSEQ_HW.V4 has been read): grow the window
   // (normally the window has the right size from the beginning: it is
   // created after MBSEQ_HW.V4 has been read, see emu_main.c)
+  // the same for the selection row (if MBSEQ_HW.V4 changes it later)
+  int want_sel = sel_row_wanted();
+  if( want_sel != sel_row_h && panel_idle() ) { // layout() resets the button states
+    int new_h = panel_h + want_sel - sel_row_h;
+    int w, h;
+    SDL_GetWindowSize(window, &w, &h);
+    SDL_SetWindowSize(window, w, (int)((float)h * new_h / panel_h + 0.5f));
+    sel_row_h = want_sel;
+    layout();
+    panel_h = new_h;
+    SDL_RenderSetLogicalSize(renderer, PANEL_W, panel_h);
+    redraw_request = 1;
+  }
+
   int want_ext = EMU_MATRIX_BLMActive() || EMU_MATRIX_TPDActive() ||
                  EMU_MATRIX_BPMDisplayActive() || EMU_MATRIX_BPMEncoderVisible();
   if( want_ext != ext_visible ) {
@@ -783,6 +860,9 @@ static panel_button_t *button_by_label(const char *label)
   for(int i=0; i<NUM_BUTTONS; ++i)
     if( strcmp(buttons[i].label, label) == 0 )
       return &buttons[i];
+  for(int i=0; i<16 && sel_row_h; ++i)
+    if( strcmp(sel_buttons[i].label, label) == 0 )
+      return &sel_buttons[i];
   return NULL;
 }
 
@@ -1006,6 +1086,9 @@ static panel_button_t *button_at(int x, int y)
   for(int i=0; i<NUM_BUTTONS; ++i)
     if( SDL_PointInRect(&p, &buttons[i].rect) )
       return &buttons[i];
+  for(int i=0; i<16 && sel_row_h; ++i)
+    if( SDL_PointInRect(&p, &sel_buttons[i].rect) )
+      return &sel_buttons[i];
   if( ext_visible && EMU_MATRIX_BLMActive() )
     for(int i=0; i<64; ++i)
       if( SDL_PointInRect(&p, &blm_cells[i].rect) )
@@ -1127,9 +1210,9 @@ s32 EMU_PANEL_Poll(void)
   }
 
   // delayed releases
-  panel_button_t *all[3] = { buttons, gp_buttons, blm_cells };
-  int num[3] = { NUM_BUTTONS, 16, 64 };
-  for(int k=0; k<3; ++k)
+  panel_button_t *all[4] = { buttons, gp_buttons, blm_cells, sel_buttons };
+  int num[4] = { NUM_BUTTONS, 16, 64, sel_row_h ? 16 : 0 };
+  for(int k=0; k<4; ++k)
     for(int i=0; i<num[k]; ++i) {
       panel_button_t *b = &all[k][i];
       if( b->release_pending && (u32)(t - b->press_ms) >= MIN_PRESS_MS ) {
@@ -1194,11 +1277,11 @@ s32 EMU_PANEL_TestEventPush(const char *label, int is_encoder, int value, int ph
     x = blm_cells[blm_row*16 + blm_col].rect.x + BLM_CELL/2;
     y = blm_cells[blm_row*16 + blm_col].rect.y + BLM_CELL/2;
   }
-  for(int i=0; i<NUM_BUTTONS; ++i)
-    if( strcmp(buttons[i].label, label) == 0 ) {
-      x = buttons[i].rect.x + BTN_W/2;
-      y = buttons[i].rect.y + BTN_H/2;
-    }
+  panel_button_t *lb = button_by_label(label);
+  if( lb ) {
+    x = lb->rect.x + lb->rect.w/2;
+    y = lb->rect.y + lb->rect.h/2;
+  }
   if( x < 0 )
     return -1;
 
@@ -1221,7 +1304,9 @@ s32 EMU_PANEL_Init(int scale)
   if( scale < 1 )
     scale = 1;
 
+  sel_row_h = sel_row_wanted();
   layout();
+  panel_h = PANEL_BASE_H;
   if( EMU_MATRIX_Forced() || EMU_MATRIX_Configured() )
     panel_h = EXT_Y + EXT_H;
 
@@ -1300,6 +1385,9 @@ void EMU_PANEL_Exit(void)
   for(int i=0; i<16; ++i)
     if( gp_buttons[i].pressed || gp_buttons[i].latched )
       EMU_INPUT_ButtonSet(*gp_buttons[i].din, 0);
+  for(int i=0; i<16; ++i)
+    if( sel_buttons[i].pressed || sel_buttons[i].latched )
+      EMU_INPUT_ButtonSet(*sel_buttons[i].din, 0);
   for(int i=0; i<64; ++i)
     EMU_MATRIX_BLMButtonSet(i/16, i%16, 0);
 

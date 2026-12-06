@@ -15,9 +15,7 @@ Status: Phase 4 (polish)
            options file, make install with menu entry, one emulator per SD dir
            BLM8X8 button/LED matrices of front panels like Wilba's or
            MIDIphy's (MBSEQ_HW.V4 with BLM8X8_ENABLED)
-  not:     OSC / Ethernet, CV/gate outputs (settings only), GP LEDs and
-           extra selection buttons of BLM8X8_DOUT_GP_MAPPING 3 (Antilog,
-           MIDIphy) - their other buttons and LEDs work
+  not:     OSC / Ethernet, CV/gate outputs (settings only)
 
 Requirements:
   gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
@@ -67,7 +65,12 @@ Run:
            BLM8X8 matrices ("M1".."M8", "M1B".. in MBSEQ_HW.V4) are emulated
            at the shift register level like the BLM: row select DOUT SR,
            LED DOUT SR and button DIN SR, inversion masks respected. GP LEDs
-           on the matrix are shown for BLM8X8_DOUT_GP_MAPPING 1 (Wilba).
+           on the matrix are shown for BLM8X8_DOUT_GP_MAPPING 1 (Wilba) and
+           3 (Antilog, MIDIphy).
+           Selection row: if BUTTON_DIRECT_TRACK1..16 are connected (e.g.
+           MIDIphy), 16 "Sel" buttons appear below the GP buttons; with
+           BLM8X8_DOUT_GP_MAPPING 3 with their dual colour LEDs (what they
+           select depends on the view: Track Sel, Mute, Par/Trg Sel, ...).
 
   Keys:    (hold the panel button while pressed; F12 or ? shows this list)
              Space          Play / Stop        Esc     Exit
@@ -126,13 +129,17 @@ Self-tests ("make check"):
      64 matrix positions pressed alone must reach the firmware's matrix
      driver as exactly this button (checks the row timing). With a card
      that enables BLM8X8 matrices, --selftest always runs this check.
+     The same with ../hwcfg/midiphy_lh (3 matrices, inverted polarity,
+     GP LEDs of mapping 3, selection buttons: Sel2 selects track 2 and
+     its LED turns red).
   6. --stress-test: real threads, sequencer running, 20 pattern changes per
      second with mixer map coupling and load time logging (both send MIDI
      from within a critical section); a watchdog fails on a deadlock
   7. (check-gui) clicks MUTE/EDIT, a BLM cell, turns the BPM encoder and
      uses keyboard shortcuts (incl. key + mouse on the same button, Shift
      for FAST) with synthetic SDL events while the real threads run; again
-     with the Wilba configuration of test 5
+     with the Wilba and the MIDIphy configuration of test 5 (MIDIphy:
+     TrkSel + click on Sel3 selects track 3)
   Tests 1-5 run deterministically in one thread (timers advanced by the 1 mS tick).
 
 Files:

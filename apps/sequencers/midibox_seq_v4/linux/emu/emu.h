@@ -79,6 +79,7 @@ extern int  EMU_MATRIX_Blm8x8ButtonAvailable(u32 pin);
 extern s32  EMU_MATRIX_Blm8x8ButtonSet(u32 pin, int pressed);
 extern int  EMU_MATRIX_Blm8x8LedGet(u32 pin);
 extern int  EMU_MATRIX_GPLedGet(int gp, int *colour1, int *colour2);
+extern int  EMU_MATRIX_SelLedGet(int sel, int *colour1, int *colour2);
 
 // emu_panel.c (SDL2 front panel)
 extern s32  EMU_PANEL_Init(int scale);

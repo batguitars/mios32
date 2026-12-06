@@ -149,6 +149,35 @@ static u16 blm_green_row(int row)
   return v;
 }
 
+// selection buttons (DIRECT_TRACK1..16, e.g. MIDIphy) and their LEDs
+// (BLM8X8_DOUT_GP_MAPPING 3): in the default view (tracks) a press selects
+// the track, and its LED shows the 2nd colour (red)
+static int selftest_selection(void)
+{
+  if( !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.direct_track[1]) )
+    return 0;
+
+  int failed = 0;
+  // the MUTE test switched the selection row to the mute view (like pressing
+  // MUTE on the hardware does): back to the tracks view
+  seq_ui_sel_view_t prev_view = seq_ui_sel_view;
+  seq_ui_sel_view = SEQ_UI_SEL_VIEW_TRACKS;
+  click_button(seq_hwcfg_button.direct_track[1]);
+  run_ms(100);
+  int g, r, led_ok = 1;
+  if( EMU_MATRIX_SelLedGet(1, &g, &r) == 0 ) // LEDs only with mapping 3
+    led_ok = r == 1 && EMU_MATRIX_SelLedGet(0, &g, &r) == 0 && r == 0;
+  int ok = ui_selected_tracks == 0x0002 && led_ok;
+  printf("%s: selection button 2 -> selected tracks %04x, LED 2 red (%s)\n", ok ? "ok  " : "FAIL",
+         ui_selected_tracks, led_ok ? "yes" : "no");
+  failed |= !ok;
+
+  click_button(seq_hwcfg_button.direct_track[0]); // back to track 1
+  run_ms(100);
+  seq_ui_sel_view = prev_view;
+  return failed;
+}
+
 // BLM8X8 front panel matrices (MBSEQ_HW.V4 with BLM8X8_ENABLED): each of
 // the 64 positions of a wired matrix is pressed alone; the firmware's driver
 // must see exactly this button. Like the 16x4 BLM, a wrong scan timing would
@@ -458,6 +487,7 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
         failed |= selftest_matrix(blm, tpd);
       if( bpm )
         failed |= selftest_bpm_display();
+      failed |= selftest_selection();
       failed |= selftest_blm8x8();
     }
   }
@@ -659,11 +689,15 @@ static int panel_test_step(double t)
   case 11: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_F2, 0); t_mark = t; break;
   case 12:
     if( t < t_mark + 0.3 ) return 1;
-    if( !(ui_selected_tracks & (1 << 1)) ) {
+    if( !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.track[1]) ) {
+      // e.g. MIDIphy: no Track buttons (tracks are selected with the selection row)
+      printf("skip: key F2 (no Track2 button in this hardware config)\n");
+    } else if( !(ui_selected_tracks & (1 << 1)) ) {
       printf("FAIL: F2 -> selected tracks %04x\n", ui_selected_tracks);
       return -1;
+    } else {
+      printf("ok  : key F2 -> track 2 selected\n");
     }
-    printf("ok  : key F2 -> track 2 selected\n");
     key("KEY:%d", SDL_SCANCODE_SPACE, 1); t_mark = t;
     break;
   case 13: if( t < t_mark + 0.1 ) return 1; key("KEY:%d", SDL_SCANCODE_SPACE, 0); t_mark = t; break;
@@ -744,6 +778,29 @@ static int panel_test_step(double t)
       int ok = toggle ? (fast1 != fast0 && fast2 == fast1) : (!fast1 && !fast2);
       printf("%s: Shift (%s FAST): tap %d -> %d, Shift+F12 -> %d\n", ok ? "ok  " : "FAIL",
              toggle ? "toggle" : "momentary", fast0, fast1, fast2);
+      if( !ok )
+        return -1;
+      // selection row (DIRECT_TRACK buttons, e.g. MIDIphy): TrkSel switches
+      // it to the tracks view, then a click on Sel3 selects track 3
+      if( !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.direct_track[2]) ||
+          !EMU_INPUT_ButtonAvailable(seq_hwcfg_button.track_sel) )
+        return 0;
+      EMU_PANEL_TestEventPush("TrkSel", 0, 0, 1);
+      t_mark = t;
+    }
+    break;
+  case 28: if( t < t_mark + 0.1 ) return 1; EMU_PANEL_TestEventPush("TrkSel", 0, 0, 0); t_mark = t; break;
+  case 29: if( t < t_mark + 0.3 ) return 1; EMU_PANEL_TestEventPush("Sel3", 0, 0, 1); t_mark = t; break;
+  case 30: if( t < t_mark + 0.1 ) return 1; EMU_PANEL_TestEventPush("Sel3", 0, 0, 0); t_mark = t; break;
+  case 31:
+    if( t < t_mark + 0.3 ) return 1;
+    {
+      int g = 0, r = 1, led_ok = 1;
+      if( EMU_MATRIX_SelLedGet(2, &g, &r) == 0 )
+        led_ok = (r == 1);
+      int ok = ui_selected_tracks == 0x0004 && led_ok;
+      printf("%s: click on TrkSel, Sel3 -> selected tracks %04x, LED 3 red (%s)\n", ok ? "ok  " : "FAIL",
+             ui_selected_tracks, led_ok ? "yes" : "no");
       return ok ? 0 : -1;
     }
   }
@@ -773,11 +830,11 @@ static int run_interactive(int gui, int print_lcd, int print_timing, double run_
     return 1;
   }
   // open the window once the hardware config (MBSEQ_HW.V4) is final, so
-  // that it gets the right size for the BLM/TPD section without resizing
-  // later (which not every SDL video backend handles); max. 5 s.
-  // Only required if there is a MBSEQ_HW.V4 which could enable them;
-  // with --blm/--tpd the size is known anyway.
-  int wait_for_hw = gui && !EMU_MATRIX_Forced() && file_exists("/MBSEQ_HW.V4");
+  // that it gets the right size for the BLM/TPD section and the selection
+  // row without resizing later (which not every SDL video backend handles);
+  // max. 5 s. Only required if there is a MBSEQ_HW.V4 (also with
+  // --blm/--tpd/--bpm: the file decides about the selection row).
+  int wait_for_hw = gui && file_exists("/MBSEQ_HW.V4");
   if( wait_for_hw ) {
     printf("Waiting for the firmware to read MBSEQ_HW.V4 before opening the window...\n");
     fflush(stdout);
