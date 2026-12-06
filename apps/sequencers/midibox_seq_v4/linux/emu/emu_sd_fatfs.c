@@ -18,6 +18,7 @@
  *    signalled with an empty name (all as FatFs does)
  *  - case insensitive paths, 8.3 names, no escape from the SD directory
  *    (see emu_sd_posix.c)
+ *  - saving MBSEQ_GC.V4 keeps the Ethernet/OSC settings (emu_sd_keep.c)
  */
 
 #include <errno.h>
@@ -249,6 +250,8 @@ FRESULT f_open(FIL *fp, const XCHAR *path, BYTE mode)
       return FR_EXIST;
 
     if( (mode & (FA_CREATE_NEW | FA_CREATE_ALWAYS)) ) {
+      if( exists )
+        EMU_SD_KeepBeforeTruncate(path, host_path);
       if( (f = fopen(host_path, "w")) == NULL ) // create or truncate
         return errno_to_fresult(errno);
       fclose(f);
@@ -394,6 +397,8 @@ FRESULT f_close(FIL *fp)
   handle_free(ix);
   fp->dir_ptr = NULL;
   fp->fs = NULL;
+  if( writable )
+    EMU_SD_KeepAfterClose(host_path);
   return FR_OK;
 }
 

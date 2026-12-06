@@ -2,9 +2,11 @@
 /*
  * Linux emulation: MIDI via the ALSA sequencer
  *
- * One ALSA client with 8 duplex ports:
+ * One ALSA client with 8 duplex ports and 4 output ports:
  *   "USB1".."USB4"   -> MIOS32 ports USB0..USB3 (package based driver)
  *   "IN1/OUT1".."IN4/OUT4" -> MIOS32 ports UART0..UART3 (byte based driver)
+ *   "IIC1".."IIC4"   -> MIOS32 ports IIC0..IIC3 (package based, OUT only
+ *                       like MBHP_IIC_MIDI with the firmware's configuration)
  *
  * USB1 is also the debug port of the firmware (MIOS32_MIDI_DEBUG_PORT), just
  * like on the hardware: MIOS Studio connected to USB1 gets the terminal.
@@ -33,7 +35,9 @@
 
 #define NUM_USB  4
 #define NUM_UART MIOS32_UART_NUM
-#define NUM_PORTS (NUM_USB + NUM_UART)
+#define NUM_IIC  MIOS32_IIC_MIDI_NUM
+#define NUM_PORTS (NUM_USB + NUM_UART + NUM_IIC)
+#define FIRST_IIC (NUM_USB + NUM_UART)
 
 #define UART_RX_BUFFER_SIZE 4096
 #define USB_RX_BUFFER_SIZE  1024   // packages
@@ -41,7 +45,7 @@
 
 static snd_seq_t *seq;
 static int seq_client;
-static int seq_port[NUM_PORTS];          // ALSA port of USB0..3, UART0..3
+static int seq_port[NUM_PORTS];          // ALSA port of USB0..3, UART0..3, IIC0..3
 static snd_midi_event_t *encoder[NUM_PORTS];
 static snd_midi_event_t *decoder;
 static pthread_mutex_t alsa_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -340,7 +344,9 @@ static void handle_event(snd_seq_event_t *ev)
       return; // not a MIDI event (e.g. port subscription notification)
   }
 
-  if( port_ix < NUM_USB ) {
+  if( port_ix >= FIRST_IIC ) {
+    return; // OUT only (the ports have no write capability, just in case)
+  } else if( port_ix < NUM_USB ) {
     pthread_mutex_lock(&parser_mutex);
     for(long i=0; i<len; ++i)
       usb_parse_byte(port_ix, data[i]);
@@ -405,12 +411,17 @@ s32 EMU_MIDI_Init(const char *client_name)
 
   for(i=0; i<NUM_PORTS; ++i) {
     char name[32];
+    unsigned port_caps = caps;
     if( i < NUM_USB )
       snprintf(name, sizeof(name), "USB%d", i + 1);
-    else
+    else if( i < FIRST_IIC )
       snprintf(name, sizeof(name), "IN%d/OUT%d", i - NUM_USB + 1, i - NUM_USB + 1);
+    else {
+      snprintf(name, sizeof(name), "IIC%d", i - FIRST_IIC + 1);
+      port_caps = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ;
+    }
 
-    seq_port[i] = snd_seq_create_simple_port(seq, name, caps, type);
+    seq_port[i] = snd_seq_create_simple_port(seq, name, port_caps, type);
     if( seq_port[i] < 0 || snd_midi_event_new(SYSEX_ENCODER_SIZE, &encoder[i]) < 0 ) {
       fprintf(stderr, "WARNING: failed to create ALSA port %s - running without MIDI\n", name);
       EMU_MIDI_Exit();
@@ -430,7 +441,7 @@ s32 EMU_MIDI_Init(const char *client_name)
   }
   rx_thread_running = 1;
 
-  printf("MIDI: ALSA client %d \"%s\" (ports USB1..4, IN1/OUT1..IN4/OUT4)\n", seq_client, client_name);
+  printf("MIDI: ALSA client %d \"%s\" (ports USB1..4, IN1/OUT1..IN4/OUT4, IIC1..4)\n", seq_client, client_name);
   return 0;
 }
 
@@ -554,4 +565,57 @@ s32 MIOS32_USB_MIDI_PackageReceive(mios32_midi_package_t *package)
   pthread_mutex_unlock(&rx_mutex);
 
   return status;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// MIOS32_IIC_MIDI (used by mios32_midi.c): OUT only, like MBHP_IIC_MIDI
+// modules with the firmware's configuration (MIOS32_IIC_MIDIx_ENABLED 1)
+/////////////////////////////////////////////////////////////////////////////
+static u8 iic_rs_optimisation[NUM_IIC];
+
+s32 MIOS32_IIC_MIDI_Init(u32 mode)                   { return 0; }
+s32 MIOS32_IIC_MIDI_ScanInterfaces(void)             { return 0; }
+s32 MIOS32_IIC_MIDI_CheckAvailable(u8 iic_port)      { return iic_port < NUM_IIC; }
+s32 MIOS32_IIC_MIDI_Periodic_mS(void)                { return 0; }
+s32 MIOS32_IIC_MIDI_RS_Reset(u8 iic_port)            { return iic_port < NUM_IIC ? 0 : -1; }
+
+s32 MIOS32_IIC_MIDI_RS_OptimisationSet(u8 iic_port, u8 enable)
+{
+  if( iic_port >= NUM_IIC )
+    return -1;
+  iic_rs_optimisation[iic_port] = enable;
+  return 0;
+}
+
+s32 MIOS32_IIC_MIDI_RS_OptimisationGet(u8 iic_port)
+{
+  return iic_port < NUM_IIC ? iic_rs_optimisation[iic_port] : -1;
+}
+
+s32 MIOS32_IIC_MIDI_PackageSend_NonBlocking(u8 iic_port, mios32_midi_package_t package)
+{
+  u8 bytes[3] = { package.evnt0, package.evnt1, package.evnt2 };
+
+  if( iic_port >= NUM_IIC )
+    return -1;
+  if( package.type < 2 )
+    return 0; // reserved CINs
+  alsa_send_bytes(FIRST_IIC + iic_port, bytes, cin_len[package.type]);
+  return 0;
+}
+
+s32 MIOS32_IIC_MIDI_PackageSend(u8 iic_port, mios32_midi_package_t package)
+{
+  return MIOS32_IIC_MIDI_PackageSend_NonBlocking(iic_port, package);
+}
+
+s32 MIOS32_IIC_MIDI_PackageReceive_NonBlocking(u8 iic_port, mios32_midi_package_t *package)
+{
+  return -1; // OUT only
+}
+
+s32 MIOS32_IIC_MIDI_PackageReceive(u8 iic_port, mios32_midi_package_t *package)
+{
+  return -1; // OUT only
 }

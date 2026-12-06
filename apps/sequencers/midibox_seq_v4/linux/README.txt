@@ -3,13 +3,18 @@ MIDIbox SEQ V4 - Linux emulation
 
 Runs the unmodified firmware core (../core) as a Linux program. The MIOS32
 hardware layer is replaced by ./emu (based on the MacOS emulation in ../macos).
+It is built as a V4+ (like the STM32F4 firmware), so an SD card of a V4+ keeps
+all its settings when the emulation saves to it: DrumCC, 32 CV channels with
+calibration, IIC ports. The Ethernet/OSC settings of MBSEQ_GC.V4 aren't used
+by the emulation, but are kept when it saves the file.
 
 Status: Phase 4 (polish)
   done:    real-time task threads, BPM timer, ALSA MIDI, SD Card directory,
            MBSEQ terminal on stdin/stdout, SDL2 front panel, 16x4 BLM, TPD,
            tempo encoder with 4 digit BPM display
            options file, make install with menu entry, one emulator per SD dir
-  not:     OSC / Ethernet
+  not:     OSC / Ethernet, CV/gate outputs (settings only),
+           front panels with a BLM8X8 button/LED matrix (Wilba, MIDIphy)
 
 Requirements:
   gcc/g++, make, pkg-config, libasound2-dev, libsdl2-dev
@@ -45,6 +50,7 @@ Run:
              USB1..USB4   = MBSEQ ports USB1..4 (USB1 is also the debug port,
                             MIOS Studio connected to it gets the terminal)
              IN1/OUT1..IN4/OUT4 = MBSEQ ports IN1..4/OUT1..4
+             IIC1..IIC4   = MBSEQ ports IIC1..4 (OUT only, like MBHP_IIC_MIDI)
            Connect with aconnect, qjackctl, etc.
 
   Panel:   left click = press while held, right click = latch/unlatch

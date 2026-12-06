@@ -11,10 +11,14 @@
 #ifndef _MIOS32_CONFIG_H
 #define _MIOS32_CONFIG_H
 
+// the emulation is a V4+ (like the STM32F4 firmware): session files of a V4+
+// keep their V4+ settings (DrumCC, 32 CV channels with calibration) when saved
+#define MBSEQV4P
+
 // The boot message which is print during startup and returned on a SysEx query
 //                                <---------------------->
 #define MIOS32_LCD_BOOT_MSG_DELAY 0 // we delay the boot and print a message inside the app
-#define MIOS32_LCD_BOOT_MSG_LINE1 "MIDIbox SEQ V4.098 Emu"
+#define MIOS32_LCD_BOOT_MSG_LINE1 "MBSEQ V4+.098 Emu"
 #define MIOS32_LCD_BOOT_MSG_LINE2 "(C) 2026 T. Klose"
 
 // function used to output debug messages (must be printf compatible!)
@@ -26,8 +30,6 @@ extern void APP_SendDebugMessage(char *format, ...);
 #define MIOS32_DONT_USE_IRQ
 #define MIOS32_DONT_USE_AIN
 #define MIOS32_DONT_USE_MF
-#define MIOS32_DONT_USE_IIC
-#define MIOS32_DONT_USE_IIC_MIDI
 #define MIOS32_DONT_USE_SPI_MIDI
 #define MIOS32_DONT_USE_DELAY
 #define MIOS32_DONT_USE_ENC28J60
@@ -41,6 +43,21 @@ extern void APP_SendDebugMessage(char *format, ...);
 #define MIOS32_MIDI_DEBUG_PORT USB0
 
 #define MIOS32_UART_NUM 4
+
+// IIC0..3 (MBHP_IIC_MIDI, OUT only) are ALSA sequencer ports, too
+// (emu/emu_midi.c). MIOS32_IIC itself isn't emulated, only the MIDI layer.
+#define MIOS32_IIC_MIDI_NUM 4
+#define MIOS32_IIC_MIDI0_ENABLED    1
+#define MIOS32_IIC_MIDI1_ENABLED    1
+#define MIOS32_IIC_MIDI2_ENABLED    1
+#define MIOS32_IIC_MIDI3_ENABLED    1
+
+// AOUT interface like the V4+ firmware: calibration for up to 12 octaves,
+// up to 32 channels (4 AOUT modules). There is no CV output in the emulation,
+// but the settings are kept and stored.
+#define AOUT_NUM_CALI_POINTS_X 12
+#define AOUT_NUM_CALI_POINTS_Y_INTERVAL (12*0x200)
+#define AOUT_NUM_CHANNELS 32
 #define MIOS32_UART_RX_BUFFER_SIZE 4096
 #define MIOS32_UART_TX_BUFFER_SIZE 4096
 

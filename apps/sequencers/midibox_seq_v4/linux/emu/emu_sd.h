@@ -38,6 +38,10 @@ extern int EMU_SD_DirRead(const void *owner, emu_sd_dirent_t *ent);
 
 extern int EMU_SD_SpaceGet(unsigned long long *total_bytes, unsigned long long *free_bytes);
 
+// emu_sd_keep.c: keeps the settings of MBSEQ_GC.V4 which the emulation can't use
+extern void EMU_SD_KeepBeforeTruncate(const char *sd_path, const char *host_path);
+extern void EMU_SD_KeepAfterClose(const char *host_path);
+
 #ifdef __cplusplus
 }
 #endif
