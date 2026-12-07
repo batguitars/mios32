@@ -2,7 +2,7 @@
 /*
  * Gen track page
  *
- * Four views, SELECT switches to the next one:
+ * Five views, SELECT switches to the next one:
  *
  * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
  *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
@@ -16,6 +16,10 @@
  *
  * Voice: GP encoders 1-5 edit style, poly/mono, voicing and the mono play
  *   direction. The right LCD shows the notes of the next pulses.
+ *
+ * Phrase: GP encoders 1-4 edit the phrase shape (4 cadences, 4 LFOs), its
+ *   range in scale steps and its length in bars. The right LCD shows the
+ *   offset over the phrase and the current position.
  *
  * Repeat: GP encoders 1-7 edit the note repeater: repeats (0-48, infinite),
  *   time, free time, velocity ramp, pace and choke/tail mode. GP button 16
@@ -55,8 +59,9 @@
 #define VIEW_RHYTHM        0
 #define VIEW_PITCH         1
 #define VIEW_VOICE         2
-#define VIEW_REPEAT        3
-#define NUM_VIEWS          4
+#define VIEW_PHRASE        3
+#define VIEW_REPEAT        4
+#define NUM_VIEWS          5
 
 // rhythm view
 #define NUM_RHYTHM_ITEMS   9
@@ -94,6 +99,12 @@
 #define ITEM_R_RAMP        4
 #define ITEM_R_PACE        5
 #define ITEM_R_MODE        6
+
+// phrase view (ITEM_GXTY is item 0 as well)
+#define NUM_PHRASE_ITEMS   4
+#define ITEM_PH_PHRASE     1
+#define ITEM_PH_RANGE      2
+#define ITEM_PH_BARS       3
 
 #define KEYS_MENU          0
 #define KEYS_SCALE         1
@@ -134,6 +145,7 @@ static u8 NumItems(void)
   if( view == VIEW_PITCH ) return NUM_PITCH_ITEMS;
   if( view == VIEW_VOICE ) return NUM_VOICE_ITEMS;
   if( view == VIEW_REPEAT ) return NUM_REPEAT_ITEMS;
+  if( view == VIEW_PHRASE ) return NUM_PHRASE_ITEMS;
   return NUM_RHYTHM_ITEMS;
 }
 
@@ -181,6 +193,20 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
       break;
     case ITEM_TRANSPOSE:
       gt->transpose = IncValue(gt->transpose, -GEN_TRANSPOSE_MAX, GEN_TRANSPOSE_MAX, incrementer, 0);
+      break;
+    default:
+      return 0;
+    }
+  } else if( view == VIEW_PHRASE ) {
+    switch( item ) {
+    case ITEM_PH_PHRASE:
+      gt->phrase = IncValue(gt->phrase, 0, GEN_PHRASE_COUNT - 1, incrementer, 0);
+      break;
+    case ITEM_PH_RANGE:
+      gt->range = IncValue(gt->range, -GEN_RANGE_MAX, GEN_RANGE_MAX, incrementer, 0);
+      break;
+    case ITEM_PH_BARS:
+      gt->phrase_bars = IncValue(gt->phrase_bars, 1, GEN_PHRASE_BARS_MAX, incrementer, 0);
       break;
     default:
       return 0;
@@ -294,7 +320,7 @@ static s32 LED_Handler(u16 *gp_leds)
     *gp_leds = KeyboardBits(&gt);
     return 0;
   }
-  if( view == VIEW_VOICE ) {
+  if( view == VIEW_VOICE || view == VIEW_PHRASE ) {
     *gp_leds = 0;
     return 0;
   }
@@ -427,7 +453,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
     if( view == VIEW_PITCH )
       return KeyboardButton(visible_track, (u8)button);
-    if( view == VIEW_VOICE )
+    if( view == VIEW_VOICE || view == VIEW_PHRASE )
       return 0;
     if( view == VIEW_REPEAT ) {
       if( button != SEQ_UI_BUTTON_GP16 )
@@ -738,10 +764,11 @@ static void LCD_Voice(u8 visible_track, const gen_track_t *gt)
   // notes of the next pulses, as long as they fit (4 characters per note)
   {
     u32 pulse = SEQ_BPM_IsRunning() ? SEQ_GEN_PulseCountGet(visible_track) : 0;
+    u32 tick = SEQ_BPM_IsRunning() ? SEQ_GEN_TickGet(visible_track) : 0;
     int col = 0;
     while( col < 40 ) {
       u8 notes[GEN_MAX_PITCHES];
-      int i, n = gen_pulse_notes(gt, pulse++, notes);
+      int i, n = gen_pulse_notes_at(gt, pulse++, tick, notes);
       if( n <= 0 || col + 4*n > 40 )
 	break;
       for(i=0; i<n; ++i) {
@@ -752,6 +779,57 @@ static void LCD_Voice(u8 visible_track, const gen_track_t *gt)
     }
     SEQ_LCD_PrintSpaces(40 - col);
   }
+}
+
+static void LCD_Phrase(u8 visible_track, const gen_track_t *gt)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk. Phr. RangeBars Now                 Pos           v
+  // G1T1 Cad2    +4    4   +3               Ofs   0   0   3   3   4   4   3   0
+
+  int i;
+  u32 tick = SEQ_BPM_IsRunning() ? SEQ_GEN_TickGet(visible_track) : 0;
+  u32 len = (u32)gt->phrase_bars * 4 * GEN_PPQN;
+  int cell = (int)(gen_phrase_pos(gt, tick) * 8 / GEN_PHRASE_RES);
+
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Trk. Phr. RangeBars Now                 ");
+  SEQ_LCD_PrintString("Pos");
+  for(i=0; i<8; ++i)
+    SEQ_LCD_PrintString((SEQ_BPM_IsRunning() && i == cell) ? "   v" : "    ");
+  SEQ_LCD_PrintSpaces(5);
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+
+  if( Flash(ITEM_PH_PHRASE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString("%-5s", gen_phrase_name(gt->phrase));
+
+  if( Flash(ITEM_PH_RANGE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->range);
+
+  if( Flash(ITEM_PH_BARS) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %3d ", gt->phrase_bars);
+
+  PrintSigned(gen_phrase_offset(gt, tick));
+  SEQ_LCD_PrintSpaces(15);
+
+  // offset in the middle of each 1/8 of the phrase
+  SEQ_LCD_PrintString("Ofs");
+  for(i=0; i<8; ++i) {
+    int ofs = gen_phrase_offset(gt, (u32)((2*i + 1) * len / 16));
+    SEQ_LCD_PrintFormattedString(" %3d", ofs);
+  }
+  SEQ_LCD_PrintSpaces(5);
 }
 
 static void LCD_Repeat(const gen_track_t *gt)
@@ -860,6 +938,8 @@ static s32 LCD_Handler(u8 high_prio)
     LCD_Pitch(&gt);
   else if( view == VIEW_VOICE )
     LCD_Voice(visible_track, &gt);
+  else if( view == VIEW_PHRASE )
+    LCD_Phrase(visible_track, &gt);
   else if( view == VIEW_REPEAT )
     LCD_Repeat(&gt);
   else

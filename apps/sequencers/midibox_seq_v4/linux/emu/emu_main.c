@@ -665,6 +665,56 @@ static int selftest_gen(void)
     printf("%s: played %d mono notes (D F A F A D' ..), %d wrong\n", arp_ok ? "ok  " : "FAIL", ons, wrong);
     failed |= !arp_ok;
   }
+  // phrase view (SELECT): Cad1, range +2 (GP3), 1 bar (GP4 -3): offsets
+  // 0 0 1 1 2 2 0 0 over the bar; the played notes must follow the phrase
+  // in sync with the track start
+  click_button(seq_hwcfg_button.select);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(3, 2);
+  run_ms(50);
+  EMU_INPUT_EncoderAdd(4, -3);
+  run_ms(200);
+  SEQ_GEN_TrackGet(track, &gt);
+  EMU_LCD_LineGet(0, 1, line0);
+  EMU_LCD_LineGet(1, 1, line);
+  int phr_ok = gt.phrase == GEN_PHRASE_CAD1 && gt.range == 2 && gt.phrase_bars == 1;
+  int phr_lcd_ok = strncmp(line0, "G1T1 Cad1   +2    1 ", 20) == 0 &&
+    strncmp(line, "Ofs   0   0   1   1   2   2   0   0", 35) == 0;
+  printf("%s: Gen phrase view: %s, range %+d, %d bar, LCD \"%s\" \"%s\"\n",
+         (phr_ok && phr_lcd_ok) ? "ok  " : "FAIL", gen_phrase_name(gt.phrase), gt.range, gt.phrase_bars,
+         line0, line);
+  failed |= !(phr_ok && phr_lcd_ok);
+
+  EMU_MIDI_TxCaptureStart(USB0);
+  EMU_MIDI_TerminalInput("play");
+  run_ms(3000);
+  EMU_MIDI_TerminalInput("stop");
+  run_ms(200);
+  n = EMU_MIDI_TxCaptureGet(notes, 256);
+  {
+    int ons = 0, wrong = 0, shifted = 0;
+    u32 t0 = 0;
+    for(int i=0; i<n; ++i) {
+      if( !notes[i].velocity )
+        continue;
+      if( ons == 0 )
+        t0 = notes[i].tick;
+      u8 expected[GEN_MAX_PITCHES];
+      u32 gen_tick = (notes[i].tick - t0) / 4; // 384 -> 96 ppqn
+      int k = gen_pulse_notes_at(&gt, (u32)ons, gen_tick, expected);
+      if( k != 1 || expected[0] != notes[i].note )
+        ++wrong;
+      if( gen_phrase_offset(&gt, gen_tick) != 0 )
+        ++shifted;
+      ++ons;
+    }
+    int ok = ons >= 10 && !wrong && shifted > 0;
+    printf("%s: played %d notes with phrase, %d shifted by it, %d wrong\n", ok ? "ok  " : "FAIL", ons, shifted, wrong);
+    failed |= !ok;
+  }
+  EMU_INPUT_EncoderAdd(3, -2); // range 0 again for the repeat test
+  run_ms(100);
+
   // repeat view (SELECT): 3 repeats (GP2 +3) at 1/32, ramp +10 (GP5):
   // each pulse is followed by 3 repeats 48 ticks apart, velocity 110, 120,
   // 127; choke mode: the mono arpeggio goes on through the repeats

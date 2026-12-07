@@ -1,7 +1,7 @@
 /*
  * libgen - rhythm engine (steps, Euclidean pulses, manual pulses, rotate,
  * division, sustain), pitch (pitch menu, scales, transpose, harmony),
- * voicing/style, note repeater and storage.
+ * voicing/style, range/phrase, note repeater and storage.
  *
  * Copyright (c) 2026 batguitars
  * SPDX-License-Identifier: MIT
@@ -43,6 +43,25 @@ static const char scale_names[GEN_SCALE_COUNT][6] = {
 
 static const char style_names[GEN_STYLE_COUNT][6] = {
   "Fixed", "Ramp", "Climb", "RmpUD", "ClmUD",
+};
+
+static const char phrase_names[GEN_PHRASE_COUNT][6] = {
+  "Cad1", "Cad2", "Cad3", "Cad4", "Saw", "Tri", "Sine", "Pulse",
+};
+
+/* cadences: 16 points over the phrase, 0..16 = 0..100 % of the range.
+ * With a range of 4 scale steps: 1 I-iii-V-I, 2 I-IV-V-IV-I, 3 half bar
+ * changes, 4 V-IV-iii-I. Our own shapes. */
+static const uint8_t cadences[4][16] = {
+  { 0, 0, 0, 0,  8, 8, 8, 8, 16,16,16,16,  0, 0, 0, 0 },
+  { 0, 0, 0, 0, 12,12,12,12, 16,16,16,16, 12,12, 0, 0 },
+  { 0, 0,16,16,  8, 8,12,12,  0, 0,16,16,  8, 8, 4, 4 },
+  {16,16,16,16, 12,12,12,12,  8, 8, 8, 8,  0, 0, 0, 0 },
+};
+
+/* first quarter of a sine wave, 0..256 in 16 steps (17 points) */
+static const uint16_t sine_quarter[17] = {
+  0, 25, 50, 74, 98, 121, 142, 162, 181, 198, 213, 226, 237, 245, 251, 255, 256
 };
 
 static uint8_t clamp_u8(int v, int lo, int hi)
@@ -100,6 +119,9 @@ void gen_track_init(gen_track_t *t)
   t->rep_free_div = GEN_PPQN / 8;
   t->ramp = 0;
   t->pace = 0;
+  t->phrase = GEN_PHRASE_CAD1;
+  t->range = 0;
+  t->phrase_bars = 4;
 }
 
 void gen_track_sanitize(gen_track_t *t)
@@ -150,6 +172,11 @@ void gen_track_sanitize(gen_track_t *t)
   else if( t->ramp < -GEN_RAMP_MAX ) t->ramp = -GEN_RAMP_MAX;
   if( t->pace > GEN_PACE_MAX ) t->pace = GEN_PACE_MAX;
   else if( t->pace < -GEN_PACE_MAX ) t->pace = -GEN_PACE_MAX;
+  if( t->phrase >= GEN_PHRASE_COUNT )
+    t->phrase = GEN_PHRASE_CAD1;
+  if( t->range > GEN_RANGE_MAX ) t->range = GEN_RANGE_MAX;
+  else if( t->range < -GEN_RANGE_MAX ) t->range = -GEN_RANGE_MAX;
+  t->phrase_bars = clamp_u8(t->phrase_bars, 1, GEN_PHRASE_BARS_MAX);
 }
 
 int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
@@ -177,7 +204,10 @@ int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
     a->rep_division == b->rep_division &&
     a->rep_free_div == b->rep_free_div &&
     a->ramp == b->ramp &&
-    a->pace == b->pace;
+    a->pace == b->pace &&
+    a->phrase == b->phrase &&
+    a->range == b->range &&
+    a->phrase_bars == b->phrase_bars;
 }
 
 static uint16_t div_ticks(uint8_t division, uint16_t free_div)
@@ -341,13 +371,13 @@ int gen_scale_shift(const gen_track_t *t, uint8_t note, int steps)
   return n;
 }
 
-int gen_pitch_notes(const gen_track_t *t, uint8_t notes[GEN_MAX_PITCHES])
+static int pitch_notes(const gen_track_t *t, int extra_steps, uint8_t notes[GEN_MAX_PITCHES])
 {
   int i, j, count = 0;
   int n = t->num_pitches > GEN_MAX_PITCHES ? GEN_MAX_PITCHES : t->num_pitches;
 
   for(i = 0; i < n; ++i) {
-    int note = gen_scale_shift(t, t->pitches[i], t->transpose);
+    int note = gen_scale_shift(t, t->pitches[i], t->transpose + extra_steps);
     int dup = 0;
     if( note < 0 )
       continue;
@@ -357,6 +387,11 @@ int gen_pitch_notes(const gen_track_t *t, uint8_t notes[GEN_MAX_PITCHES])
       notes[count++] = (uint8_t)note;
   }
   return count;
+}
+
+int gen_pitch_notes(const gen_track_t *t, uint8_t notes[GEN_MAX_PITCHES])
+{
+  return pitch_notes(t, 0, notes);
 }
 
 int gen_pitch_in_menu(const gen_track_t *t, uint8_t note)
@@ -484,8 +519,8 @@ static int style_amount(int v, int up_down, uint32_t c)
   return v < 0 ? -k : k;
 }
 
-int gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
-                    uint8_t notes[GEN_MAX_PITCHES])
+static int pulse_notes(const gen_track_t *t, uint32_t pulse, int extra_steps,
+                       uint8_t notes[GEN_MAX_PITCHES])
 {
   uint8_t base[GEN_MAX_PITCHES];
   int n[GEN_MAX_PITCHES];
@@ -493,7 +528,7 @@ int gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
   uint32_t c;
   int k;
 
-  count = gen_pitch_notes(t, base);
+  count = pitch_notes(t, extra_steps, base);
   if( count < 1 )
     return 0;
   for(i = 0; i < count; ++i)
@@ -586,6 +621,80 @@ int gen_repeats_active(const gen_state_t *s)
   return n;
 }
 
+int gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
+                    uint8_t notes[GEN_MAX_PITCHES])
+{
+  return pulse_notes(t, pulse, 0, notes);
+}
+
+/* ---- range / phrase ---- */
+
+const char *gen_phrase_name(uint8_t phrase)
+{
+  return phrase < GEN_PHRASE_COUNT ? phrase_names[phrase] : "?";
+}
+
+/* sine over one period of GEN_PHRASE_RES: -256..256 */
+static int sin256(uint32_t p)
+{
+  uint32_t q, i, f;
+  int v;
+  p %= GEN_PHRASE_RES;
+  q = p % (GEN_PHRASE_RES / 2);                   /* half period */
+  if( q > GEN_PHRASE_RES / 4 )
+    q = GEN_PHRASE_RES / 2 - q;                    /* 0..1024 */
+  i = q / 64;
+  f = q % 64;
+  v = i >= 16 ? sine_quarter[16]
+              : (int)(sine_quarter[i] + ((uint32_t)(sine_quarter[i+1] - sine_quarter[i]) * f) / 64);
+  return p < GEN_PHRASE_RES / 2 ? v : -v;
+}
+
+int gen_phrase_shape(uint8_t phrase, uint32_t pos)
+{
+  pos %= GEN_PHRASE_RES;
+  switch( phrase ) {
+  case GEN_PHRASE_CAD1:
+  case GEN_PHRASE_CAD2:
+  case GEN_PHRASE_CAD3:
+  case GEN_PHRASE_CAD4:
+    return cadences[phrase][pos * 16 / GEN_PHRASE_RES] * 16;
+  case GEN_PHRASE_SAW:
+    return (int)(pos * 256 / GEN_PHRASE_RES);
+  case GEN_PHRASE_TRI:
+    return (int)(pos < GEN_PHRASE_RES / 2 ? pos * 512 / GEN_PHRASE_RES
+                                          : (GEN_PHRASE_RES - pos) * 512 / GEN_PHRASE_RES);
+  case GEN_PHRASE_SINE: /* (1 - cos) / 2: starts at 0 like the others */
+    return (256 - sin256(pos + GEN_PHRASE_RES / 4)) / 2;
+  case GEN_PHRASE_PULSE:
+    return pos < GEN_PHRASE_RES / 2 ? 0 : 256;
+  default:
+    return 0;
+  }
+}
+
+uint32_t gen_phrase_pos(const gen_track_t *t, uint32_t tick)
+{
+  uint32_t bars = t->phrase_bars < 1 ? 1 : (t->phrase_bars > GEN_PHRASE_BARS_MAX ? GEN_PHRASE_BARS_MAX : t->phrase_bars);
+  uint32_t len = bars * 4 * GEN_PPQN;
+  return (tick % len) * GEN_PHRASE_RES / len;
+}
+
+int gen_phrase_offset(const gen_track_t *t, uint32_t tick)
+{
+  int v, r = t->range;
+  if( r == 0 )
+    return 0;
+  v = r * gen_phrase_shape(t->phrase, gen_phrase_pos(t, tick));
+  return v >= 0 ? (v + 128) / 256 : -((-v + 128) / 256);
+}
+
+int gen_pulse_notes_at(const gen_track_t *t, uint32_t pulse, uint32_t tick,
+                       uint8_t notes[GEN_MAX_PITCHES])
+{
+  return pulse_notes(t, pulse, gen_phrase_offset(t, tick), notes);
+}
+
 void gen_state_reset(gen_state_t *s)
 {
   s->pos = -1;
@@ -595,8 +704,8 @@ void gen_state_reset(gen_state_t *s)
 }
 
 /* adds the notes of a pulse number as events */
-static int emit(const gen_track_t *t, uint32_t pulse, int velocity, uint16_t length,
-                gen_event_t *events, int count, int max_events)
+static int emit(const gen_track_t *t, uint32_t pulse, uint32_t tick, int velocity,
+                uint16_t length, gen_event_t *events, int count, int max_events)
 {
   uint8_t notes[GEN_MAX_PITCHES];
   int i, n;
@@ -606,7 +715,7 @@ static int emit(const gen_track_t *t, uint32_t pulse, int velocity, uint16_t len
   if( velocity > 127 )
     velocity = 127;
 
-  n = gen_pulse_notes(t, pulse, notes);
+  n = gen_pulse_notes_at(t, pulse, tick, notes);
   for(i = 0; i < n && count < max_events; ++i) {
     events[count].note = notes[i];
     events[count].velocity = (uint8_t)velocity;
@@ -673,7 +782,7 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
       s->rep[slot].next = tick + first;
     }
 
-    return emit(t, pulse, t->velocity,
+    return emit(t, pulse, tick, t->velocity,
                 t->repeats > 0 ? gen_repeat_gate(t, first) : gen_gate_length(t),
                 events, 0, max_events);
   }
@@ -706,7 +815,7 @@ static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
     pulse = (t->flags & GEN_FLAG_TAIL) ? r->pulse : s->pulses++;
 
     interval = next_interval(t, r->interval);
-    count = emit(t, pulse, velocity, gen_repeat_gate(t, interval >> 8), events, count, max_events);
+    count = emit(t, pulse, tick, velocity, gen_repeat_gate(t, interval >> 8), events, count, max_events);
 
     if( t->repeats != GEN_REPEATS_INF && r->done >= t->repeats ) {
       r->active = 0;
@@ -787,6 +896,10 @@ size_t gen_track_pack(const gen_track_t *t, uint8_t *buf, size_t size)
   buf[48] = (uint8_t)(t->rep_free_div >> 8);
   buf[49] = (uint8_t)t->ramp;
   buf[50] = (uint8_t)t->pace;
+  /* version 5 */
+  buf[51] = t->phrase;
+  buf[52] = (uint8_t)t->range;
+  buf[53] = t->phrase_bars;
   return GEN_PACKED_SIZE;
 }
 
@@ -796,7 +909,8 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
       (buf[0] == 1 && size < GEN_PACKED_SIZE_V1) ||
       (buf[0] == 2 && size < GEN_PACKED_SIZE_V2) ||
       (buf[0] == 3 && size < GEN_PACKED_SIZE_V3) ||
-      (buf[0] == 4 && size < GEN_PACKED_SIZE) ) {
+      (buf[0] == 4 && size < GEN_PACKED_SIZE_V4) ||
+      (buf[0] == 5 && size < GEN_PACKED_SIZE) ) {
     gen_track_init(t);
     return -1;
   }
@@ -834,6 +948,11 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
     t->rep_free_div = (uint16_t)(buf[47] | (buf[48] << 8));
     t->ramp = (int8_t)buf[49];
     t->pace = (int8_t)buf[50];
+  }
+  if( buf[0] >= 5 ) {
+    t->phrase = buf[51];
+    t->range = (int8_t)buf[52];
+    t->phrase_bars = buf[53];
   }
   gen_track_sanitize(t);
   return 0;

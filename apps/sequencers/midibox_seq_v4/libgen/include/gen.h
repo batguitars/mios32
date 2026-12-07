@@ -51,6 +51,23 @@ typedef enum {
 #define GEN_FLAG_DOWN       0x02  /* mono: play the chord from the top */
 #define GEN_FLAG_TAIL       0x04  /* repeats of earlier pulses go on (else choke) */
 
+/* Phrase: slow pitch offset in scale steps over 1..64 bars */
+typedef enum {
+  GEN_PHRASE_CAD1 = 0,   /* stepped "cadence" shapes (our own) */
+  GEN_PHRASE_CAD2,
+  GEN_PHRASE_CAD3,
+  GEN_PHRASE_CAD4,
+  GEN_PHRASE_SAW,        /* LFO shapes */
+  GEN_PHRASE_TRI,
+  GEN_PHRASE_SINE,
+  GEN_PHRASE_PULSE,
+  GEN_PHRASE_COUNT
+} gen_phrase_t;
+
+#define GEN_RANGE_MAX       24    /* phrase depth in scale steps, +/- */
+#define GEN_PHRASE_BARS_MAX 64
+#define GEN_PHRASE_RES      4096  /* phrase position resolution */
+
 /* Note repeater */
 #define GEN_REPEATS_MAX     48
 #define GEN_REPEATS_INF     (GEN_REPEATS_MAX + 1)  /* repeat until the next pulse */
@@ -122,6 +139,11 @@ typedef struct {
   uint16_t rep_free_div;               /* repeat interval for GEN_DIV_FREE */
   int8_t   ramp;                       /* velocity change per repeat */
   int8_t   pace;                       /* interval change per repeat */
+
+  /* range / phrase */
+  uint8_t  phrase;                     /* gen_phrase_t */
+  int8_t   range;                      /* +/-GEN_RANGE_MAX, 0 = off */
+  uint8_t  phrase_bars;                /* 1..GEN_PHRASE_BARS_MAX (4/4 bars) */
 } gen_track_t;
 
 /* One chain of repeats after a pulse. */
@@ -217,9 +239,28 @@ const char *gen_style_name(uint8_t style);
 /* Notes of the n-th pulse since the start (n = 0, 1, ..): the pitch menu
  * notes (gen_pitch_notes()) transformed by voicing and style; one note in
  * mono mode. Notes are kept in 0..127 by octaves, duplicates dropped.
- * Returns the number of notes. */
+ * Without the phrase offset (see gen_pulse_notes_at()). Returns the number
+ * of notes. */
 int      gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
                          uint8_t notes[GEN_MAX_PITCHES]);
+
+/* ---- range / phrase ---- */
+
+/* Short name of a phrase shape (max. 5 characters), "?" if out of range. */
+const char *gen_phrase_name(uint8_t phrase);
+
+/* Shape value 0..256 at a phrase position 0..GEN_PHRASE_RES-1. */
+int      gen_phrase_shape(uint8_t phrase, uint32_t pos);
+
+/* Phrase position 0..GEN_PHRASE_RES-1 at a tick (since the start). */
+uint32_t gen_phrase_pos(const gen_track_t *t, uint32_t tick);
+
+/* Pitch offset in scale steps at a tick: range * shape, rounded. */
+int      gen_phrase_offset(const gen_track_t *t, uint32_t tick);
+
+/* Like gen_pulse_notes(), with the phrase offset of the given tick. */
+int      gen_pulse_notes_at(const gen_track_t *t, uint32_t pulse, uint32_t tick,
+                            uint8_t notes[GEN_MAX_PITCHES]);
 
 /* ---- note repeater ---- */
 
@@ -252,11 +293,12 @@ int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
                   gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    4
+#define GEN_PACK_VERSION    5
 #define GEN_PACKED_SIZE_V1  27
 #define GEN_PACKED_SIZE_V2  42
 #define GEN_PACKED_SIZE_V3  45
-#define GEN_PACKED_SIZE     51    /* size of the current version */
+#define GEN_PACKED_SIZE_V4  51
+#define GEN_PACKED_SIZE     54    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */

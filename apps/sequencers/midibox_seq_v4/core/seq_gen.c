@@ -41,6 +41,7 @@
 
 static gen_state_t gen_state[SEQ_CORE_NUM_TRACKS];
 static u32 gen_start_tick[SEQ_CORE_NUM_TRACKS];
+static u32 gen_last_tick[SEQ_CORE_NUM_TRACKS]; // in GEN_PPQN ticks since the start
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -52,6 +53,7 @@ s32 SEQ_GEN_Init(u32 mode)
   for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
     gen_state_reset(&gen_state[track]);
     gen_start_tick[track] = 0;
+    gen_last_tick[track] = 0;
   }
 
   return 0; // no error
@@ -118,6 +120,14 @@ u32 SEQ_GEN_PulseCountGet(u8 track)
 }
 
 
+// generator tick (GEN_PPQN) played last, e.g. for the phrase position
+u32 SEQ_GEN_TickGet(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return 0;
+  return gen_last_tick[track];
+}
+
 // stops the running repeats of a track (UI task)
 s32 SEQ_GEN_RepeatsStop(u8 track)
 {
@@ -161,7 +171,8 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
 
   gen_event_t events[SEQ_GEN_MAX_EVENTS];
   s16 prev_pos = s->pos;
-  int num_events = gen_tick(&gt, s, rel_tick / TICKS_PER_GEN_TICK, events, SEQ_GEN_MAX_EVENTS);
+  gen_last_tick[track] = rel_tick / TICKS_PER_GEN_TICK;
+  int num_events = gen_tick(&gt, s, gen_last_tick[track], events, SEQ_GEN_MAX_EVENTS);
 
   if( s->pos != prev_pos ) {
     t->step = (u8)s->pos; // for the UI (step LEDs, track position)
