@@ -1,0 +1,171 @@
+// $Id$
+/*
+ * Gen tracks: algorithmic track mode based on libgen
+ *
+ * The generator runs at GEN_PPQN (96) ticks per quarter note, the sequencer
+ * core at 384, so it is called on every 4th tick relative to the track start.
+ *
+ * ==========================================================================
+ *
+ *  Copyright (C) 2026 batguitars
+ *  Licensed for personal non-commercial use only.
+ *  All other rights reserved.
+ *  (libgen itself, in ../libgen, is MIT licensed.)
+ *
+ * ==========================================================================
+ */
+
+/////////////////////////////////////////////////////////////////////////////
+// Include files
+/////////////////////////////////////////////////////////////////////////////
+
+#include <mios32.h>
+#include <string.h>
+#include <seq_midi_out.h>
+
+#include "seq_gen.h"
+#include "seq_par.h"
+#include "seq_robotize.h"
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Local definitions
+/////////////////////////////////////////////////////////////////////////////
+
+#define TICKS_PER_GEN_TICK  (384 / GEN_PPQN)
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Local variables
+/////////////////////////////////////////////////////////////////////////////
+
+static gen_state_t gen_state[SEQ_CORE_NUM_TRACKS];
+static u32 gen_start_tick[SEQ_CORE_NUM_TRACKS];
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Initialisation
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_GEN_Init(u32 mode)
+{
+  u8 track;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    gen_state_reset(&gen_state[track]);
+    gen_start_tick[track] = 0;
+  }
+
+  return 0; // no error
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Parameter storage in the parameter layer memory
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_GEN_TrackGet(u8 track, gen_track_t *gt)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS ) {
+    gen_track_init(gt);
+    return 0;
+  }
+
+  const u8 *mem = (const u8 *)&seq_par_layer_value[track][0];
+  if( mem[0] != SEQ_GEN_STORAGE_MAGIC0 || mem[1] != SEQ_GEN_STORAGE_MAGIC1 ) {
+    gen_track_init(gt);
+    return 0;
+  }
+
+  return (gen_track_unpack(gt, &mem[2], GEN_PACKED_SIZE) == 0) ? 1 : 0;
+}
+
+s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+
+  u8 *mem = (u8 *)&seq_par_layer_value[track][0];
+  u8 buf[GEN_PACKED_SIZE];
+  if( gen_track_pack(gt, buf, sizeof(buf)) != GEN_PACKED_SIZE )
+    return -2;
+
+  // the sequencer task reads this memory while playing
+  MIOS32_IRQ_Disable();
+  mem[0] = SEQ_GEN_STORAGE_MAGIC0;
+  mem[1] = SEQ_GEN_STORAGE_MAGIC1;
+  memcpy(&mem[2], buf, GEN_PACKED_SIZE);
+  MIOS32_IRQ_Enable();
+
+  return 0; // no error
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Playback position
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_GEN_PlayedStepGet(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+  return gen_state[track].pos;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// Called by SEQ_CORE_Tick() on each tick for a Gen track
+// muted: the track is muted (or otherwise silent), but keeps its position
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u8 muted)
+{
+  gen_state_t *s = &gen_state[track];
+
+  // (re)start: playback start, synch to measure, track position reset
+  if( t->state.FIRST_CLK ) {
+    t->state.FIRST_CLK = 0;
+    gen_state_reset(s);
+    gen_start_tick[track] = bpm_tick;
+  }
+
+  u32 rel_tick = bpm_tick - gen_start_tick[track];
+  if( rel_tick % TICKS_PER_GEN_TICK )
+    return 0;
+
+  gen_track_t gt;
+  SEQ_GEN_TrackGet(track, &gt);
+
+  gen_event_t events[SEQ_GEN_MAX_EVENTS];
+  s16 prev_pos = s->pos;
+  int num_events = gen_tick(&gt, s, rel_tick / TICKS_PER_GEN_TICK, events, SEQ_GEN_MAX_EVENTS);
+
+  if( s->pos != prev_pos ) {
+    t->step = (u8)s->pos; // for the UI (step LEDs, track position)
+    seq_core_step_update_req = 1;
+  }
+
+  if( muted || num_events <= 0 )
+    return 0;
+
+  seq_robotize_flags_t robotize_flags;
+  robotize_flags.ALL = 0;
+
+  int i;
+  for(i=0; i<num_events; ++i) {
+    gen_event_t *e = &events[i];
+    mios32_midi_package_t p;
+
+    p.ALL      = 0;
+    p.type     = NoteOn;
+    p.cable    = track;
+    p.event    = NoteOn;
+    p.chn      = tcc->midi_chn;
+    p.note     = e->note & 0x7f;
+    p.velocity = e->velocity & 0x7f;
+    if( !p.velocity )
+      continue;
+
+    SEQ_CORE_ScheduleEvent(track, t, tcc, p, SEQ_MIDI_OUT_OnOffEvent,
+                           bpm_tick + (u32)e->offset * TICKS_PER_GEN_TICK,
+                           (u32)e->length * TICKS_PER_GEN_TICK,
+                           0, robotize_flags);
+  }
+
+  return num_events;
+}

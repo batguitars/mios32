@@ -43,6 +43,9 @@
 #include "seq_cc.h"
 #include "seq_midi_port.h"
 #include "seq_song.h"
+#include "seq_gen.h"
+#include "seq_par.h"
+#include "seq_ui_pages.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -452,6 +455,158 @@ static int file_exists(const char *fat_path)
 //  1st run, empty card: confirm the "create session" request like the user
 //          would do in the UI and check that the session files are written
 //  2nd run: the session must be found and loaded
+// Gen track (seq_gen.c, libgen): switch track 1 to Gen on the Track Mode
+// page, set 5 pulses on the Gen page, add a manual pulse with GP button 3,
+// play and check the notes and their timing at the track's port. The other
+// tracks are muted meanwhile; mode, port, channel and mutes are restored.
+static int selftest_gen(void)
+{
+  int failed = 0;
+  const u8 track = 0;
+  u8 prev_mode = SEQ_CC_Get(track, SEQ_CC_MODE);
+  u8 prev_port = SEQ_CC_Get(track, SEQ_CC_MIDI_PORT);
+  u8 prev_chn = SEQ_CC_Get(track, SEQ_CC_MIDI_CHANNEL);
+  u16 prev_muted = seq_core_trk_muted;
+  u8 prev_group = ui_selected_group;
+  u16 prev_tracks = ui_selected_tracks;
+  u8 prev_gen_mem[SEQ_GEN_STORAGE_SIZE];
+  memcpy(prev_gen_mem, &seq_par_layer_value[track][0], sizeof(prev_gen_mem));
+
+  ui_selected_group = 0;
+  ui_selected_tracks = 1 << track;
+  SEQ_CC_Set(track, SEQ_CC_MIDI_PORT, USB0);
+  SEQ_CC_Set(track, SEQ_CC_MIDI_CHANNEL, 15);
+  seq_core_trk_muted = 0xffff & ~(1 << track);
+
+  // Track Mode page: GP6 selects Gen
+  SEQ_UI_PageSet(SEQ_UI_PAGE_TRKMODE);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(6, 1);
+  run_ms(100);
+  int mode_ok = SEQ_CC_Get(track, SEQ_CC_MODE) == SEQ_CORE_TRKMODE_Gen;
+  char line[41];
+  EMU_LCD_LineGet(0, 0, line);
+  int lcd_mode_ok = strstr(line, ">Gen<") != NULL;
+  printf("%s: Track Mode page, GP6 -> mode %d (Gen), LCD \"%s\"\n", (mode_ok && lcd_mode_ok) ? "ok  " : "FAIL",
+         SEQ_CC_Get(track, SEQ_CC_MODE), line);
+  failed |= !(mode_ok && lcd_mode_ok);
+
+  // Gen page: GP3 = pulses +5, GP button 3 = manual pulse on step 3
+  SEQ_UI_PageSet(SEQ_UI_PAGE_GEN);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(3, 5);
+  run_ms(100);
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[2]) ) {
+    click_button(seq_hwcfg_button.gp[2]);
+  } else {
+    printf("      (GP button 3 not wired: manual pulse set directly)\n");
+    gen_track_t g;
+    SEQ_GEN_TrackGet(track, &g);
+    gen_toggle_step(&g, 2);
+    SEQ_GEN_TrackSet(track, &g);
+  }
+  run_ms(200);
+  gen_track_t gt;
+  int stored = SEQ_GEN_TrackGet(track, &gt);
+  char steps[17];
+  for(int i=0; i<16; ++i)
+    steps[i] = gen_is_euclid_pulse(&gt, i) ? '*' : (gen_is_manual_pulse(&gt, i) ? '+' : '-');
+  steps[16] = 0;
+  EMU_LCD_LineGet(1, 1, line);
+  int par_ok = stored && gt.steps == 16 && gt.pulses == 5 && strcmp(steps, "*-+-*--*--*--*--") == 0;
+  int lcd_ok = strstr(line, "* - + - * - - * - - * - - * - -") != NULL;
+  printf("%s: Gen page, GP3 +5 pulses, GP button 3 -> %s (stored %d), LCD \"%s\"\n",
+         (par_ok && lcd_ok) ? "ok  " : "FAIL", steps, stored, line);
+  failed |= !(par_ok && lcd_ok);
+
+  // play: notes on the expected steps (96 ticks per 16th), length 96 ticks
+  static const int pulse_steps[] = { 0, 2, 4, 7, 10, 13 };
+  emu_midi_note_t notes[256];
+  EMU_MIDI_TxCaptureStart(USB0);
+  EMU_MIDI_TerminalInput("play");
+  run_ms(2500);
+  u32 stop_tick = SEQ_BPM_TickGet(); // "stop" cuts the note played then
+  EMU_MIDI_TerminalInput("stop");
+  run_ms(200);
+  int n = EMU_MIDI_TxCaptureGet(notes, 256);
+
+  int ons = 0, timing_bad = 0, len_bad = 0, other = 0;
+  u32 t0 = 0;
+  for(int i=0; i<n; ++i) {
+    if( notes[i].chn != 15 || notes[i].note != 60 ) { ++other; continue; }
+    if( !notes[i].velocity )
+      continue;
+    if( ons == 0 )
+      t0 = notes[i].tick;
+    int k = ons % 6, loop = ons / 6;
+    long expected = (long)(loop * 16 + pulse_steps[k]) * 96;
+    long dt = (long)(notes[i].tick - t0);
+    if( dt < expected - 2 || dt > expected + 2 )
+      ++timing_bad;
+    // matching note off
+    for(int j=i+1; j<n; ++j)
+      if( notes[j].chn == 15 && notes[j].note == 60 && !notes[j].velocity ) {
+        long len = (long)(notes[j].tick - notes[i].tick);
+        if( (len < 96 - 3 || len > 96 + 3) && notes[i].tick + 96 < stop_tick ) {
+          ++len_bad;
+          printf("      note at tick %u: length %ld (stop at %u)\n", (unsigned)notes[i].tick, len, (unsigned)stop_tick);
+        }
+        break;
+      }
+    ++ons;
+  }
+  int play_ok = ons >= 6 && !timing_bad && !len_bad && !other;
+  printf("%s: played %d Gen notes at %d BPM: timing errors %d, length errors %d, other notes %d\n",
+         play_ok ? "ok  " : "FAIL", ons, (int)SEQ_BPM_Get(), timing_bad, len_bad, other);
+  failed |= !play_ok;
+
+  // save and load: pattern A2 of bank 1 with the Gen track. The original A2
+  // is kept in group 2 meanwhile and written back afterwards
+  if( SEQ_FILE_B_NumPatterns(0) > 1 ) {
+    seq_pattern_t p0 = seq_pattern[0], p1 = seq_pattern[1];
+    gen_track_t before, after;
+    s32 st[5];
+    SEQ_GEN_TrackGet(track, &before);
+    MUTEX_SDCARD_TAKE;
+    st[0] = SEQ_FILE_B_PatternRead(0, 1, 1, 0);                          // A2 -> group 2 (backup)
+    st[1] = SEQ_FILE_B_PatternWrite(seq_file_session_name, 0, 1, 0, 0); // group 1 -> A2
+    memset(&seq_par_layer_value[track][0], 0, SEQ_GEN_STORAGE_SIZE);
+    SEQ_CC_Set(track, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Normal);
+    st[2] = SEQ_FILE_B_PatternRead(0, 1, 0, 0);                          // A2 -> group 1
+    int mode_after = SEQ_CC_Get(track, SEQ_CC_MODE);
+    int stored_after = SEQ_GEN_TrackGet(track, &after);
+    st[3] = SEQ_FILE_B_PatternWrite(seq_file_session_name, 0, 1, 1, 0); // original A2 back
+    st[4] = SEQ_FILE_B_PatternRead(p0.bank, p0.pattern, 0, 0);
+    SEQ_FILE_B_PatternRead(p1.bank, p1.pattern, 1, 0);
+    MUTEX_SDCARD_GIVE;
+    int ok = st[0] >= 0 && st[1] >= 0 && st[2] >= 0 && st[3] >= 0 && st[4] >= 0 &&
+      mode_after == SEQ_CORE_TRKMODE_Gen && stored_after && gen_track_equal(&before, &after);
+    printf("%s: Gen track saved to A2 and loaded again: mode %d, parameters %s (status %d %d %d %d %d)\n",
+           ok ? "ok  " : "FAIL", mode_after, gen_track_equal(&before, &after) ? "equal" : "DIFFERENT",
+           (int)st[0], (int)st[1], (int)st[2], (int)st[3], (int)st[4]);
+    if( !ok ) {
+      printf("      before: steps %d pulses %d rotate %d div %d vel %d sus %d note %d add %llx del %llx\n",
+             before.steps, before.pulses, before.rotate, before.division, before.velocity, before.sustain, before.note,
+             (unsigned long long)before.add_mask, (unsigned long long)before.del_mask);
+      printf("      after:  steps %d pulses %d rotate %d div %d vel %d sus %d note %d add %llx del %llx\n",
+             after.steps, after.pulses, after.rotate, after.division, after.velocity, after.sustain, after.note,
+             (unsigned long long)after.add_mask, (unsigned long long)after.del_mask);
+    }
+    failed |= !ok;
+  }
+
+  // restore (group 1 was loaded again above, if the save test ran)
+  memcpy(&seq_par_layer_value[track][0], prev_gen_mem, sizeof(prev_gen_mem));
+  SEQ_CC_Set(track, SEQ_CC_MODE, prev_mode);
+  SEQ_CC_Set(track, SEQ_CC_MIDI_PORT, prev_port);
+  SEQ_CC_Set(track, SEQ_CC_MIDI_CHANNEL, prev_chn);
+  seq_core_trk_muted = prev_muted;
+  ui_selected_group = prev_group;
+  ui_selected_tracks = prev_tracks;
+  click_button(seq_hwcfg_button.edit);
+  return failed;
+}
+
 static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
 {
   int failed = 0;
@@ -673,6 +828,7 @@ static int selftest(const char *sd_dir, int blm, int tpd, int bpm)
       failed |= selftest_cv();
       failed |= selftest_selection();
       failed |= selftest_blm8x8();
+      failed |= selftest_gen();
     }
   }
 

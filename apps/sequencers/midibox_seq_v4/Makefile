@@ -27,7 +27,8 @@ ARM_SOURCE      =
 ARM_AS_SOURCE   =
 
 C_INCLUDE = 	-I mios32 \
-		-I core
+		-I core \
+		-I libgen/include
 
 A_INCLUDE = 	-I .
 

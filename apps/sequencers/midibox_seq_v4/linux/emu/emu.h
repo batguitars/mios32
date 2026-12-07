@@ -44,6 +44,14 @@ extern void EMU_MIDI_DebugOutputEnable(int enable);
 extern void EMU_MIDI_TerminalInput(const char *line);
 extern void EMU_MIDI_TxStatsGet(u32 *note_on, u32 *clock);
 extern u32 EMU_MIDI_TxNoteOnsGet(mios32_midi_port_t port);
+typedef struct {
+  u32 tick;      // SEQ_BPM_TickGet() when sent
+  u8  chn;
+  u8  note;
+  u8  velocity;  // 0 = note off
+} emu_midi_note_t;
+extern void EMU_MIDI_TxCaptureStart(mios32_midi_port_t port);
+extern int  EMU_MIDI_TxCaptureGet(emu_midi_note_t *notes, int max);
 extern long EMU_MIDI_ClockGapMaxGet(int reset);
 
 // emu_timer.c

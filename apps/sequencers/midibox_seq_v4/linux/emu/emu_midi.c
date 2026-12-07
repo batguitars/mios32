@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include <mios32.h>
+#include <seq_bpm.h>
 
 #include "emu.h"
 
@@ -92,6 +93,26 @@ long EMU_MIDI_ClockGapMaxGet(int reset)
   return us;
 }
 
+// note capture of one port for tests (EMU_MIDI_TxCaptureStart())
+#define TX_CAPTURE_SIZE 512
+static pthread_mutex_t capture_mutex = PTHREAD_MUTEX_INITIALIZER;
+static int capture_port_ix = -1;
+static int capture_num;
+static emu_midi_note_t capture_buf[TX_CAPTURE_SIZE];
+
+static void tx_capture(int port_ix, const u8 *msg)
+{
+  pthread_mutex_lock(&capture_mutex);
+  if( port_ix >= 0 && port_ix == capture_port_ix && capture_num < TX_CAPTURE_SIZE ) {
+    emu_midi_note_t *n = &capture_buf[capture_num++];
+    n->tick = SEQ_BPM_TickGet();
+    n->chn = msg[0] & 0x0f;
+    n->note = msg[1];
+    n->velocity = ((msg[0] & 0xf0) == 0x90) ? msg[2] : 0;
+  }
+  pthread_mutex_unlock(&capture_mutex);
+}
+
 static void tx_stats(int port_ix, const u8 *buffer, int len)
 {
   // running status may be used on UARTs - only status bytes are counted
@@ -100,10 +121,13 @@ static void tx_stats(int port_ix, const u8 *buffer, int len)
       ++tx_clock_ctr;
       clock_gap_update();
     }
-    else if( (buffer[i] & 0xf0) == 0x90 && i+2 < len && buffer[i+2] ) {
-      ++tx_note_on_ctr;
-      if( port_ix >= 0 && port_ix < NUM_PORTS )
-        ++tx_port_note_on_ctr[port_ix];
+    else if( (buffer[i] & 0xe0) == 0x80 && i+2 < len ) { // note on or off
+      if( (buffer[i] & 0xf0) == 0x90 && buffer[i+2] ) {
+        ++tx_note_on_ctr;
+        if( port_ix >= 0 && port_ix < NUM_PORTS )
+          ++tx_port_note_on_ctr[port_ix];
+      }
+      tx_capture(port_ix, &buffer[i]);
     }
   }
 }
@@ -114,19 +138,45 @@ void EMU_MIDI_TxStatsGet(u32 *note_on, u32 *clock)
   *clock = tx_clock_ctr;
 }
 
+// index of a MIOS32 port in seq_port[] (USB0..3, UART0..3, IIC0..3; DEFAULT
+// is resolved to the default port), -1 for other ports
+static int tx_port_ix(mios32_midi_port_t port)
+{
+  if( port == DEFAULT )
+    port = MIOS32_MIDI_DefaultPortGet();
+  if( port >= USB0 && port < USB0 + NUM_USB )
+    return port - USB0;
+  if( port >= UART0 && port < UART0 + NUM_UART )
+    return NUM_USB + (port - UART0);
+  if( port >= IIC0 && port < IIC0 + NUM_IIC )
+    return FIRST_IIC + (port - IIC0);
+  return -1;
+}
+
+// starts capturing note on/off events sent to a port (discards earlier ones)
+void EMU_MIDI_TxCaptureStart(mios32_midi_port_t port)
+{
+  pthread_mutex_lock(&capture_mutex);
+  capture_port_ix = tx_port_ix(port);
+  capture_num = 0;
+  pthread_mutex_unlock(&capture_mutex);
+}
+
+// copies up to max captured events, returns their number
+int EMU_MIDI_TxCaptureGet(emu_midi_note_t *notes, int max)
+{
+  pthread_mutex_lock(&capture_mutex);
+  int n = capture_num < max ? capture_num : max;
+  memcpy(notes, capture_buf, n * sizeof(emu_midi_note_t));
+  pthread_mutex_unlock(&capture_mutex);
+  return n;
+}
+
 // note-ons sent to a MIOS32 port (USB0..3, UART0..3, IIC0..3; DEFAULT is
 // resolved to the default port); 0 for other ports
 u32 EMU_MIDI_TxNoteOnsGet(mios32_midi_port_t port)
 {
-  if( port == DEFAULT )
-    port = MIOS32_MIDI_DefaultPortGet();
-  int ix = -1;
-  if( port >= USB0 && port < USB0 + NUM_USB )
-    ix = port - USB0;
-  else if( port >= UART0 && port < UART0 + NUM_UART )
-    ix = NUM_USB + (port - UART0);
-  else if( port >= IIC0 && port < IIC0 + NUM_IIC )
-    ix = FIRST_IIC + (port - IIC0);
+  int ix = tx_port_ix(port);
   return ix < 0 ? 0 : tx_port_note_on_ctr[ix];
 }
 

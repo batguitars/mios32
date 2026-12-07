@@ -87,11 +87,11 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
     case SEQ_UI_ENCODER_GP3:
     case SEQ_UI_ENCODER_GP4:
     case SEQ_UI_ENCODER_GP5:
+    case SEQ_UI_ENCODER_GP6:
       ui_selected_item = ITEM_MODE;
       SEQ_UI_CC_Set(SEQ_CC_MODE, encoder-1);
       return 1;
 
-    case SEQ_UI_ENCODER_GP6:
     case SEQ_UI_ENCODER_GP7:
       return -1; // not mapped
 
@@ -135,7 +135,7 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
       return SEQ_UI_GxTyInc(incrementer);
 
     case ITEM_MODE:
-      return SEQ_UI_CC_Inc(SEQ_CC_MODE, 0, 3, incrementer);
+      return SEQ_UI_CC_Inc(SEQ_CC_MODE, 0, SEQ_CORE_TRKMODE_Gen, incrementer);
 
     case ITEM_BUS:
       return SEQ_UI_CC_Inc(SEQ_CC_BUSASG, 0, 3, incrementer);
@@ -234,7 +234,7 @@ static s32 LCD_Handler(u8 high_prio)
   // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
   // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
   // <--------------------------------------><-------------------------------------->
-  // Trk. off     Transpose              Bus Note  Hold Sort ReSt. STrg  FTS  Sustain
+  // Trk. off     Transpose  Gen         Bus Note  Hold Sort ReSt. STrg  FTS  Sustain
   // G1T1   >Normal<  Arpeggiator         1  First  on   on   on    on   on     on
 
   u8 visible_track = SEQ_UI_VisibleTrackGet();
@@ -256,12 +256,13 @@ static s32 LCD_Handler(u8 high_prio)
     ">off<        ",
     ">Normal<     ",
     ">Transpose<  ",
-    ">Arpeggiator<"
+    ">Arpeggiator<",
+    ">Gen<        "
   };
   int i;
   int selected_mode = SEQ_CC_Get(visible_track, SEQ_CC_MODE);
-  for(i=0; i<4; ++i) {
-    u8 x = 4 + 5*i;
+  for(i=0; i<5; ++i) {
+    u8 x = (i < 4) ? (4 + 5*i) : 26; // Gen: upper line, after Transpose
     SEQ_LCD_CursorSet(x, i%2);
 
     // print unmodified name if item selected
@@ -286,8 +287,7 @@ static s32 LCD_Handler(u8 high_prio)
   }
 
   // additional spaces to fill LCD (avoids artefacts on page switches)
-  SEQ_LCD_CursorSet(25, 0);
-  SEQ_LCD_PrintSpaces(15);
+  // (upper line: the Gen entry fills it up to the header)
   SEQ_LCD_CursorSet(32, 1);
   SEQ_LCD_PrintSpaces(8);
 

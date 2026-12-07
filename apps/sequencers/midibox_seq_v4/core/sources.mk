@@ -30,6 +30,7 @@ SEQ_CORE_SOURCE = \
 	core/seq_ui_trkmorph.c \
 	core/seq_ui_trkrnd.c \
 	core/seq_ui_trkeuclid.c \
+	core/seq_ui_gen.c \
 	core/seq_ui_trkjam.c \
 	core/seq_ui_trgasg.c \
 	core/seq_ui_fx.c \
@@ -78,6 +79,8 @@ SEQ_CORE_SOURCE = \
 	core/seq_humanize.c \
 	core/seq_robotize.c \
 	core/seq_lfo.c \
+	core/seq_gen.c \
+	libgen/src/gen.c \
 	core/seq_chord.c \
 	core/seq_pattern.c \
 	core/seq_record.c \

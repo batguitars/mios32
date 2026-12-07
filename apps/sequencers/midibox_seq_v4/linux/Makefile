@@ -84,6 +84,7 @@ INCLUDES := \
 	-I$(EMU_DIR) \
 	-I$(EMU_DIR)/emu \
 	-I$(APP_PATH)/core \
+	-I$(APP_PATH)/libgen/include \
 	-I$(MIOS32_PATH)/include/mios32 \
 	-I$(MIOS32_PATH)/modules/app_lcd/macos \
 	-I$(MIOS32_PATH)/modules/blm \
