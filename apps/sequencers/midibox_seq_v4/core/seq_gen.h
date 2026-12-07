@@ -49,6 +49,7 @@ extern s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt);
 
 // played step of a Gen track (0..steps-1), -1 if it hasn't played yet
 extern s32 SEQ_GEN_PlayedStepGet(u8 track);
+extern u32 SEQ_GEN_PulseCountGet(u8 track);
 
 // called from SEQ_CORE_Tick() for tracks in SEQ_CORE_TRKMODE_Gen
 extern s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u8 muted);

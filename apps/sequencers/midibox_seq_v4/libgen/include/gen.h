@@ -35,6 +35,20 @@ extern "C" {
 #define GEN_MAX_PITCHES     8     /* notes in the pitch menu */
 #define GEN_DEFAULT_NOTE    60
 #define GEN_TRANSPOSE_MAX   24    /* transpose range in scale steps, +/- */
+#define GEN_VOICING_MAX     16    /* voicing range in inversion steps, +/- */
+
+/* Styles: how voicing transforms the chord from pulse to pulse. */
+typedef enum {
+  GEN_STYLE_FIXED = 0,   /* static inversion by 'voicing' steps */
+  GEN_STYLE_RAMP,        /* inversion 0, 1, .. voicing, then again */
+  GEN_STYLE_CLIMB,       /* whole chord 0, 1, .. voicing octaves, then again */
+  GEN_STYLE_RAMP_UD,     /* ramp back and forth */
+  GEN_STYLE_CLIMB_UD,    /* climb back and forth */
+  GEN_STYLE_COUNT
+} gen_style_t;
+
+#define GEN_FLAG_MONO       0x01  /* one note per pulse (arpeggio) */
+#define GEN_FLAG_DOWN       0x02  /* mono: play the chord from the top */
 
 /* Scales. The masks are our own choice where the T-1 doesn't publish them. */
 typedef enum {
@@ -87,12 +101,18 @@ typedef struct {
   uint16_t user_scale;                 /* 12 bit mask, bit 0 = root, always set */
   int8_t   transpose;                  /* scale steps, +/-GEN_TRANSPOSE_MAX */
   uint8_t  harmony_next;               /* round robin start of gen_harmony() */
+
+  /* voicing / style */
+  uint8_t  style;                      /* gen_style_t */
+  uint8_t  flags;                      /* GEN_FLAG_* */
+  int8_t   voicing;                    /* +/-GEN_VOICING_MAX */
 } gen_track_t;
 
 /* Playback state of one track. Not persistent. */
 typedef struct {
   int16_t  pos;        /* step played last, -1 after reset */
   uint32_t loops;      /* completed passes through all steps */
+  uint32_t pulses;     /* pulses played since the reset (drives the style) */
 } gen_state_t;
 
 /* One note produced by gen_tick(). */
@@ -163,6 +183,18 @@ int      gen_pitch_toggle(gen_track_t *t, uint8_t note);
  * another tone (no undo). Returns 0 if no tone can move, else 1. */
 int      gen_harmony(gen_track_t *t, int dir);
 
+/* ---- voicing / style ---- */
+
+/* Short name of a style (max. 5 characters), "?" if out of range. */
+const char *gen_style_name(uint8_t style);
+
+/* Notes of the n-th pulse since the start (n = 0, 1, ..): the pitch menu
+ * notes (gen_pitch_notes()) transformed by voicing and style; one note in
+ * mono mode. Notes are kept in 0..127 by octaves, duplicates dropped.
+ * Returns the number of notes. */
+int      gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
+                         uint8_t notes[GEN_MAX_PITCHES]);
+
 /* ---- playback ---- */
 void     gen_state_reset(gen_state_t *s);
 
@@ -172,9 +204,10 @@ int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
                   gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    2
+#define GEN_PACK_VERSION    3
 #define GEN_PACKED_SIZE_V1  27
-#define GEN_PACKED_SIZE     42    /* size of the current version */
+#define GEN_PACKED_SIZE_V2  42
+#define GEN_PACKED_SIZE     45    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */

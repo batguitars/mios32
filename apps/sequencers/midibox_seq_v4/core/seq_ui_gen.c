@@ -2,7 +2,7 @@
 /*
  * Gen track page
  *
- * Two views, SELECT switches between them:
+ * Three views, SELECT switches to the next one:
  *
  * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
  *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
@@ -13,6 +13,9 @@
  *   they add or remove notes of the pitch menu (mode "Menu"), or degrees of
  *   the user scale relative to the root (mode "Scale"). GP15/16 move the
  *   keyboard one octave down/up.
+ *
+ * Voice: GP encoders 1-5 edit style, poly/mono, voicing and the mono play
+ *   direction. The right LCD shows the notes of the next pulses.
  *
  * ==========================================================================
  *
@@ -46,6 +49,8 @@
 
 #define VIEW_RHYTHM        0
 #define VIEW_PITCH         1
+#define VIEW_VOICE         2
+#define NUM_VIEWS          3
 
 // rhythm view
 #define NUM_RHYTHM_ITEMS   9
@@ -67,6 +72,13 @@
 #define ITEM_P_HARMONY     4
 #define ITEM_P_OCTAVE      5
 #define ITEM_P_KEYS        6
+
+// voice view (ITEM_GXTY is item 0 as well)
+#define NUM_VOICE_ITEMS    5
+#define ITEM_V_STYLE       1
+#define ITEM_V_MONO        2
+#define ITEM_V_VOICING     3
+#define ITEM_V_DIRECTION   4
 
 #define KEYS_MENU          0
 #define KEYS_SCALE         1
@@ -104,7 +116,9 @@ static u8 IsGenTrack(u8 track)
 
 static u8 NumItems(void)
 {
-  return (view == VIEW_PITCH) ? NUM_PITCH_ITEMS : NUM_RHYTHM_ITEMS;
+  if( view == VIEW_PITCH ) return NUM_PITCH_ITEMS;
+  if( view == VIEW_VOICE ) return NUM_VOICE_ITEMS;
+  return NUM_RHYTHM_ITEMS;
 }
 
 static s32 IncValue(int value, int min, int max, s32 incrementer, u8 wrap)
@@ -151,6 +165,23 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
       break;
     case ITEM_TRANSPOSE:
       gt->transpose = IncValue(gt->transpose, -GEN_TRANSPOSE_MAX, GEN_TRANSPOSE_MAX, incrementer, 0);
+      break;
+    default:
+      return 0;
+    }
+  } else if( view == VIEW_VOICE ) {
+    switch( item ) {
+    case ITEM_V_STYLE:
+      gt->style = IncValue(gt->style, 0, GEN_STYLE_COUNT - 1, incrementer, 0);
+      break;
+    case ITEM_V_MONO:
+      if( incrementer > 0 ) gt->flags |= GEN_FLAG_MONO; else gt->flags &= ~GEN_FLAG_MONO;
+      break;
+    case ITEM_V_VOICING:
+      gt->voicing = IncValue(gt->voicing, -GEN_VOICING_MAX, GEN_VOICING_MAX, incrementer, 0);
+      break;
+    case ITEM_V_DIRECTION:
+      if( incrementer > 0 ) gt->flags |= GEN_FLAG_DOWN; else gt->flags &= ~GEN_FLAG_DOWN;
       break;
     default:
       return 0;
@@ -222,6 +253,10 @@ static s32 LED_Handler(u16 *gp_leds)
 
   if( view == VIEW_PITCH ) {
     *gp_leds = KeyboardBits(&gt);
+    return 0;
+  }
+  if( view == VIEW_VOICE ) {
+    *gp_leds = 0;
     return 0;
   }
 
@@ -348,6 +383,8 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
     if( view == VIEW_PITCH )
       return KeyboardButton(visible_track, (u8)button);
+    if( view == VIEW_VOICE )
+      return 0;
 
     // toggle the pulse on this step of the visible track
     gen_track_t gt;
@@ -363,7 +400,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
   switch( button ) {
     case SEQ_UI_BUTTON_Select:
-      view = (view == VIEW_RHYTHM) ? VIEW_PITCH : VIEW_RHYTHM;
+      view = (view + 1) % NUM_VIEWS;
       if( ui_selected_item >= NumItems() )
 	ui_selected_item = 0;
       harmony_moves = 0;
@@ -606,6 +643,63 @@ static void LCD_Pitch(const gen_track_t *gt)
   SEQ_LCD_PrintFormattedString("%2dn ", gt->num_pitches);
 }
 
+static void LCD_Voice(u8 visible_track, const gen_track_t *gt)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk. StyleMode Voic.Dir.                Next pulses:
+  // G1T1 Ramp Mono   +2  Up                 C-3 E-3 G-3|E-3 G-3 C-4|G-3 C-4 E-4|
+
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Trk. StyleMode Voic.Dir.                ");
+  SEQ_LCD_PrintString("Next pulses:                            ");
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+
+  if( Flash(ITEM_V_STYLE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString("%-5s", gen_style_name(gt->style));
+
+  if( Flash(ITEM_V_MONO) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintString((gt->flags & GEN_FLAG_MONO) ? "Mono " : "Poly ");
+
+  if( Flash(ITEM_V_VOICING) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->voicing);
+
+  if( Flash(ITEM_V_DIRECTION) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintString((gt->flags & GEN_FLAG_DOWN) ? "Down " : " Up  ");
+
+  SEQ_LCD_PrintSpaces(15);
+
+  // notes of the next pulses, as long as they fit (4 characters per note)
+  {
+    u32 pulse = SEQ_BPM_IsRunning() ? SEQ_GEN_PulseCountGet(visible_track) : 0;
+    int col = 0;
+    while( col < 40 ) {
+      u8 notes[GEN_MAX_PITCHES];
+      int i, n = gen_pulse_notes(gt, pulse++, notes);
+      if( n <= 0 || col + 4*n > 40 )
+	break;
+      for(i=0; i<n; ++i) {
+	SEQ_LCD_PrintNote(notes[i]);
+	SEQ_LCD_PrintChar((i == n-1) ? '|' : ' ');
+      }
+      col += 4*n;
+    }
+    SEQ_LCD_PrintSpaces(40 - col);
+  }
+}
+
 static s32 LCD_Handler(u8 high_prio)
 {
   u8 visible_track = SEQ_UI_VisibleTrackGet();
@@ -632,6 +726,8 @@ static s32 LCD_Handler(u8 high_prio)
 
   if( view == VIEW_PITCH )
     LCD_Pitch(&gt);
+  else if( view == VIEW_VOICE )
+    LCD_Voice(visible_track, &gt);
   else
     LCD_Rhythm(visible_track, &gt);
 

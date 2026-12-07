@@ -624,6 +624,47 @@ static int selftest_gen(void)
     printf("%s: played %d chords D-3 F-3 A-3, %d wrong\n", chord_ok ? "ok  " : "FAIL", chords, bad);
     failed |= !chord_ok;
   }
+  // voice view (SELECT): Ramp (GP2 +1), Mono (GP3 +1), voicing +1 (GP4):
+  // arpeggio D F A, then one inversion higher F A D, then again
+  click_button(seq_hwcfg_button.select);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(2, 1);
+  run_ms(50);
+  EMU_INPUT_EncoderAdd(3, 1);
+  run_ms(50);
+  EMU_INPUT_EncoderAdd(4, 1);
+  run_ms(200);
+  SEQ_GEN_TrackGet(track, &gt);
+  EMU_LCD_LineGet(0, 1, line0);
+  EMU_LCD_LineGet(1, 1, line);
+  int voice_ok = gt.style == GEN_STYLE_RAMP && (gt.flags & GEN_FLAG_MONO) && gt.voicing == 1;
+  int voice_lcd_ok = strncmp(line0, "G1T1 Ramp Mono   +1  Up ", 24) == 0 &&
+    strncmp(line, "D-3|F-3|A-3|F-3|A-3|D-4|D-3|", 28) == 0;
+  printf("%s: Gen voice view: style %s, %s, voicing %+d, LCD \"%s\" \"%s\"\n",
+         (voice_ok && voice_lcd_ok) ? "ok  " : "FAIL", gen_style_name(gt.style),
+         (gt.flags & GEN_FLAG_MONO) ? "mono" : "poly", gt.voicing, line0, line);
+  failed |= !(voice_ok && voice_lcd_ok);
+
+  EMU_MIDI_TxCaptureStart(USB0);
+  EMU_MIDI_TerminalInput("play");
+  run_ms(2000);
+  EMU_MIDI_TerminalInput("stop");
+  run_ms(200);
+  n = EMU_MIDI_TxCaptureGet(notes, 256);
+  {
+    static const u8 arp[6] = { 62, 65, 69, 65, 69, 74 };
+    int ons = 0, wrong = 0;
+    for(int i=0; i<n; ++i) {
+      if( !notes[i].velocity )
+        continue;
+      if( notes[i].note != arp[ons % 6] )
+        ++wrong;
+      ++ons;
+    }
+    int arp_ok = ons >= 8 && !wrong;
+    printf("%s: played %d mono notes (D F A F A D' ..), %d wrong\n", arp_ok ? "ok  " : "FAIL", ons, wrong);
+    failed |= !arp_ok;
+  }
   click_button(seq_hwcfg_button.select); // back to the rhythm view
 
   // save and load: pattern A2 of bank 1 with the Gen track. The original A2

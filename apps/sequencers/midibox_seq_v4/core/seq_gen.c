@@ -109,6 +109,15 @@ s32 SEQ_GEN_PlayedStepGet(u8 track)
 }
 
 
+// number of pulses played since the start: the next pulse has this number
+u32 SEQ_GEN_PulseCountGet(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return 0;
+  return gen_state[track].pulses;
+}
+
+
 /////////////////////////////////////////////////////////////////////////////
 // Called by SEQ_CORE_Tick() on each tick for a Gen track
 // muted: the track is muted (or otherwise silent), but keeps its position
