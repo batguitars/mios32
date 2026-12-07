@@ -32,6 +32,7 @@ public:
 
     //==============================================================================
     void scanMidiDevices(const String& searchPort = String());
+    void updatePortList(const String& wantedPort, const String& logMessage = String());
 
     //==============================================================================
     void paint(Graphics& g);
@@ -45,6 +46,7 @@ protected:
     //==============================================================================
     LogBox* monitorLogBox;
     ComboBox* midiPortSelector;
+    enum { unavailablePortItemId = 0x7fff }; // selector item of an unavailable port
     Label* midiPortLabel;
 
     //==============================================================================
