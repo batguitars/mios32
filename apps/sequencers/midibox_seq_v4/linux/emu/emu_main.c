@@ -665,6 +665,81 @@ static int selftest_gen(void)
     printf("%s: played %d mono notes (D F A F A D' ..), %d wrong\n", arp_ok ? "ok  " : "FAIL", ons, wrong);
     failed |= !arp_ok;
   }
+  // repeat view (SELECT): 3 repeats (GP2 +3) at 1/32, ramp +10 (GP5):
+  // each pulse is followed by 3 repeats 48 ticks apart, velocity 110, 120,
+  // 127; choke mode: the mono arpeggio goes on through the repeats
+  click_button(seq_hwcfg_button.select);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(2, 3);
+  run_ms(50);
+  EMU_INPUT_EncoderAdd(5, 10);
+  run_ms(200);
+  SEQ_GEN_TrackGet(track, &gt);
+  EMU_LCD_LineGet(0, 1, line0);
+  EMU_LCD_LineGet(1, 0, line);
+  char line1r[41];
+  EMU_LCD_LineGet(1, 1, line1r);
+  int rep_ok = gt.repeats == 3 && gt.ramp == 10 && gt.rep_division == GEN_DIV_1_32 && !(gt.flags & GEN_FLAG_TAIL);
+  int rep_lcd_ok = strncmp(line0, "G1T1     3 1/32  --- +10    0 Choke", 35) == 0 &&
+    strncmp(line, "Tck  12  24  36", 15) == 0 && strncmp(line1r, "Vel 110 120 127", 15) == 0;
+  printf("%s: Gen repeat view: %d repeats, ramp %+d, LCD \"%s\" \"%s\" \"%s\"\n",
+         (rep_ok && rep_lcd_ok) ? "ok  " : "FAIL", gt.repeats, gt.ramp, line0, line, line1r);
+  failed |= !(rep_ok && rep_lcd_ok);
+
+  EMU_MIDI_TxCaptureStart(USB0);
+  EMU_MIDI_TerminalInput("play");
+  run_ms(2000);
+  EMU_MIDI_TerminalInput("stop");
+  run_ms(200);
+  n = EMU_MIDI_TxCaptureGet(notes, 256);
+  {
+    static const u8 arp[6] = { 62, 65, 69, 65, 69, 74 };
+    static const u8 vel[4] = { 100, 110, 120, 127 };
+    int ons = 0, wrong_note = 0, wrong_time = 0, wrong_vel = 0;
+    u32 t0 = 0, pulse_tick = 0;
+    for(int i=0; i<n; ++i) {
+      if( !notes[i].velocity )
+        continue;
+      if( ons == 0 )
+        t0 = notes[i].tick;
+      int k = ons % 4; // 0 = pulse, 1..3 = repeats
+      u32 rel = notes[i].tick - t0;
+      if( k == 0 ) {
+        pulse_tick = rel;
+        if( rel % 96 )
+          ++wrong_time;
+      } else if( rel != pulse_tick + 48 * k )
+        ++wrong_time;
+      if( notes[i].velocity != vel[k] )
+        ++wrong_vel;
+      if( notes[i].note != arp[ons % 6] )
+        ++wrong_note;
+      ++ons;
+    }
+    int ok = ons >= 12 && !wrong_note && !wrong_time && !wrong_vel;
+    printf("%s: played %d notes with repeats: wrong notes %d, timing %d, velocity %d\n",
+           ok ? "ok  " : "FAIL", ons, wrong_note, wrong_time, wrong_vel);
+    failed |= !ok;
+  }
+
+  // infinite repeats run until GP16 stops them (sequencer kept running)
+  EMU_INPUT_EncoderAdd(2, GEN_REPEATS_INF);
+  run_ms(100);
+  EMU_MIDI_TerminalInput("play");
+  run_ms(300);
+  int running = SEQ_GEN_RepeatsActive(track);
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[15]) )
+    click_button(seq_hwcfg_button.gp[15]);
+  else
+    SEQ_GEN_RepeatsStop(track);
+  int stopped = !SEQ_GEN_RepeatsActive(track);
+  EMU_MIDI_TerminalInput("stop");
+  run_ms(200);
+  int inf_ok = running && stopped;
+  printf("%s: infinite repeats running %d, stopped by GP16 %d\n",
+         inf_ok ? "ok  " : "FAIL", running, stopped);
+  failed |= !inf_ok;
+
   click_button(seq_hwcfg_button.select); // back to the rhythm view
 
   // save and load: pattern A2 of bank 1 with the Gen track. The original A2

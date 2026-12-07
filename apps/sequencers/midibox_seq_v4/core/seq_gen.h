@@ -33,7 +33,7 @@
 #define SEQ_GEN_STORAGE_SIZE     (2 + GEN_PACKED_SIZE)
 
 // maximum number of notes a Gen track plays at once
-#define SEQ_GEN_MAX_EVENTS       8
+#define SEQ_GEN_MAX_EVENTS       32 // pulse + repeats of up to 4 chains
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -50,6 +50,8 @@ extern s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt);
 // played step of a Gen track (0..steps-1), -1 if it hasn't played yet
 extern s32 SEQ_GEN_PlayedStepGet(u8 track);
 extern u32 SEQ_GEN_PulseCountGet(u8 track);
+extern s32 SEQ_GEN_RepeatsStop(u8 track);
+extern s32 SEQ_GEN_RepeatsActive(u8 track);
 
 // called from SEQ_CORE_Tick() for tracks in SEQ_CORE_TRKMODE_Gen
 extern s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u8 muted);

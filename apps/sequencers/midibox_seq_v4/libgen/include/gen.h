@@ -49,6 +49,15 @@ typedef enum {
 
 #define GEN_FLAG_MONO       0x01  /* one note per pulse (arpeggio) */
 #define GEN_FLAG_DOWN       0x02  /* mono: play the chord from the top */
+#define GEN_FLAG_TAIL       0x04  /* repeats of earlier pulses go on (else choke) */
+
+/* Note repeater */
+#define GEN_REPEATS_MAX     48
+#define GEN_REPEATS_INF     (GEN_REPEATS_MAX + 1)  /* repeat until the next pulse */
+#define GEN_RAMP_MAX        64    /* velocity change per repeat, +/- */
+#define GEN_PACE_MAX        100   /* +100: each interval x1.5, -100: x0.5 */
+#define GEN_REPEAT_MIN_TICKS 3    /* 1/128: shortest repeat interval */
+#define GEN_MAX_TAILS       4     /* repeat chains at the same time (tail mode) */
 
 /* Scales. The masks are our own choice where the T-1 doesn't publish them. */
 typedef enum {
@@ -106,13 +115,30 @@ typedef struct {
   uint8_t  style;                      /* gen_style_t */
   uint8_t  flags;                      /* GEN_FLAG_* */
   int8_t   voicing;                    /* +/-GEN_VOICING_MAX */
+
+  /* note repeater */
+  uint8_t  repeats;                    /* 0..GEN_REPEATS_MAX, GEN_REPEATS_INF */
+  uint8_t  rep_division;               /* gen_division_t of the repeats ("time") */
+  uint16_t rep_free_div;               /* repeat interval for GEN_DIV_FREE */
+  int8_t   ramp;                       /* velocity change per repeat */
+  int8_t   pace;                       /* interval change per repeat */
 } gen_track_t;
+
+/* One chain of repeats after a pulse. */
+typedef struct {
+  uint8_t  active;
+  uint8_t  done;       /* repeats played */
+  uint32_t next;       /* tick of the next repeat */
+  uint32_t interval;   /* current interval in 1/256 ticks */
+  uint32_t pulse;      /* pulse number of the origin (tail mode: its notes) */
+} gen_repeat_t;
 
 /* Playback state of one track. Not persistent. */
 typedef struct {
   int16_t  pos;        /* step played last, -1 after reset */
   uint32_t loops;      /* completed passes through all steps */
   uint32_t pulses;     /* pulses played since the reset (drives the style) */
+  gen_repeat_t rep[GEN_MAX_TAILS];
 } gen_state_t;
 
 /* One note produced by gen_tick(). */
@@ -195,19 +221,42 @@ const char *gen_style_name(uint8_t style);
 int      gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
                          uint8_t notes[GEN_MAX_PITCHES]);
 
+/* ---- note repeater ---- */
+
+/* Interval of the first repeat in GEN_PPQN ticks. */
+uint16_t gen_repeat_ticks(const gen_track_t *t);
+
+/* Gate length of a note followed by a repeat 'interval' ticks later. */
+uint16_t gen_repeat_gate(const gen_track_t *t, uint32_t interval);
+
+/* Stops all repeats (like CLEAR on the T-1). */
+void     gen_repeats_stop(gen_state_t *s);
+
+/* The first 'max' repeats of a pulse: offsets[i] = ticks after the pulse,
+ * velocities[i] = 0 for silent repeats. Returns the number of repeats
+ * (<= max; all of them for infinite repeats). */
+int      gen_repeat_preview(const gen_track_t *t, uint32_t *offsets,
+                            uint8_t *velocities, int max);
+
+/* Number of running repeat chains. */
+int      gen_repeats_active(const gen_state_t *s);
+
 /* ---- playback ---- */
 void     gen_state_reset(gen_state_t *s);
 
-/* Call once per GEN_PPQN tick; tick 0 is the start of playback. Writes up to
- * max_events events and returns their number. */
+/* Call once per GEN_PPQN tick, without gaps; tick 0 is the start of
+ * playback. Plays the pulse of a step and the repeats due on this tick.
+ * Writes up to max_events events (more are dropped) and returns their
+ * number. */
 int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
                   gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    3
+#define GEN_PACK_VERSION    4
 #define GEN_PACKED_SIZE_V1  27
 #define GEN_PACKED_SIZE_V2  42
-#define GEN_PACKED_SIZE     45    /* size of the current version */
+#define GEN_PACKED_SIZE_V3  45
+#define GEN_PACKED_SIZE     51    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */

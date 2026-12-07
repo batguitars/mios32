@@ -2,7 +2,7 @@
 /*
  * Gen track page
  *
- * Three views, SELECT switches to the next one:
+ * Four views, SELECT switches to the next one:
  *
  * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
  *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
@@ -16,6 +16,11 @@
  *
  * Voice: GP encoders 1-5 edit style, poly/mono, voicing and the mono play
  *   direction. The right LCD shows the notes of the next pulses.
+ *
+ * Repeat: GP encoders 1-7 edit the note repeater: repeats (0-48, infinite),
+ *   time, free time, velocity ramp, pace and choke/tail mode. GP button 16
+ *   stops running repeats. The right LCD shows when the repeats play and
+ *   their velocities.
  *
  * ==========================================================================
  *
@@ -50,7 +55,8 @@
 #define VIEW_RHYTHM        0
 #define VIEW_PITCH         1
 #define VIEW_VOICE         2
-#define NUM_VIEWS          3
+#define VIEW_REPEAT        3
+#define NUM_VIEWS          4
 
 // rhythm view
 #define NUM_RHYTHM_ITEMS   9
@@ -79,6 +85,15 @@
 #define ITEM_V_MONO        2
 #define ITEM_V_VOICING     3
 #define ITEM_V_DIRECTION   4
+
+// repeat view (ITEM_GXTY is item 0 as well)
+#define NUM_REPEAT_ITEMS   7
+#define ITEM_R_REPEATS     1
+#define ITEM_R_TIME        2
+#define ITEM_R_FREE_TIME   3
+#define ITEM_R_RAMP        4
+#define ITEM_R_PACE        5
+#define ITEM_R_MODE        6
 
 #define KEYS_MENU          0
 #define KEYS_SCALE         1
@@ -118,6 +133,7 @@ static u8 NumItems(void)
 {
   if( view == VIEW_PITCH ) return NUM_PITCH_ITEMS;
   if( view == VIEW_VOICE ) return NUM_VOICE_ITEMS;
+  if( view == VIEW_REPEAT ) return NUM_REPEAT_ITEMS;
   return NUM_RHYTHM_ITEMS;
 }
 
@@ -165,6 +181,29 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
       break;
     case ITEM_TRANSPOSE:
       gt->transpose = IncValue(gt->transpose, -GEN_TRANSPOSE_MAX, GEN_TRANSPOSE_MAX, incrementer, 0);
+      break;
+    default:
+      return 0;
+    }
+  } else if( view == VIEW_REPEAT ) {
+    switch( item ) {
+    case ITEM_R_REPEATS:
+      gt->repeats = IncValue(gt->repeats, 0, GEN_REPEATS_INF, incrementer, 0);
+      break;
+    case ITEM_R_TIME:
+      gt->rep_division = IncValue(gt->rep_division, 0, GEN_DIV_COUNT - 1, incrementer, 0);
+      break;
+    case ITEM_R_FREE_TIME:
+      gt->rep_free_div = IncValue(gt->rep_free_div, GEN_FREE_DIV_MIN, GEN_FREE_DIV_MAX, incrementer, 0);
+      break;
+    case ITEM_R_RAMP:
+      gt->ramp = IncValue(gt->ramp, -GEN_RAMP_MAX, GEN_RAMP_MAX, incrementer, 0);
+      break;
+    case ITEM_R_PACE:
+      gt->pace = IncValue(gt->pace, -GEN_PACE_MAX, GEN_PACE_MAX, incrementer, 0);
+      break;
+    case ITEM_R_MODE:
+      if( incrementer > 0 ) gt->flags |= GEN_FLAG_TAIL; else gt->flags &= ~GEN_FLAG_TAIL;
       break;
     default:
       return 0;
@@ -257,6 +296,11 @@ static s32 LED_Handler(u16 *gp_leds)
   }
   if( view == VIEW_VOICE ) {
     *gp_leds = 0;
+    return 0;
+  }
+  if( view == VIEW_REPEAT ) {
+    // GP16: lit while repeats are running
+    *gp_leds = SEQ_GEN_RepeatsActive(visible_track) ? 0x8000 : 0;
     return 0;
   }
 
@@ -385,6 +429,16 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
       return KeyboardButton(visible_track, (u8)button);
     if( view == VIEW_VOICE )
       return 0;
+    if( view == VIEW_REPEAT ) {
+      if( button != SEQ_UI_BUTTON_GP16 )
+	return 0;
+      // stop the repeats of all selected Gen tracks
+      u8 track;
+      for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track)
+	if( SEQ_UI_IsSelectedTrack(track) && IsGenTrack(track) )
+	  SEQ_GEN_RepeatsStop(track);
+      return 1;
+    }
 
     // toggle the pulse on this step of the visible track
     gen_track_t gt;
@@ -700,6 +754,84 @@ static void LCD_Voice(u8 visible_track, const gen_track_t *gt)
   }
 }
 
+static void LCD_Repeat(const gen_track_t *gt)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk. Rpts.Time FreeTRamp Pace Mode      Tck  12  24  36  48  60  72  84  96 Stop
+  // G1T1    3 1/32  ---  +20    0 Choke     Vel 120 127 127
+
+  int i;
+
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Trk. Rpts.Time FreeTRamp Pace Mode      ");
+
+  uint32_t offsets[8];
+  u8 velocities[8];
+  int n = gen_repeat_preview(gt, offsets, velocities, 8);
+
+  SEQ_LCD_PrintString("Tck");
+  for(i=0; i<8; ++i) {
+    if( i < n && offsets[i] < 1000 )
+      SEQ_LCD_PrintFormattedString(" %3d", (int)offsets[i]);
+    else if( i < n )
+      SEQ_LCD_PrintString(" >1k");
+    else
+      SEQ_LCD_PrintSpaces(4);
+  }
+  SEQ_LCD_PrintString(" Stop");
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+
+  if( Flash(ITEM_R_REPEATS) )
+    SEQ_LCD_PrintSpaces(5);
+  else if( gt->repeats == GEN_REPEATS_INF )
+    SEQ_LCD_PrintString("  Inf");
+  else
+    SEQ_LCD_PrintFormattedString("  %3d", gt->repeats);
+
+  if( Flash(ITEM_R_TIME) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %s", division_names[gt->rep_division < GEN_DIV_COUNT ? gt->rep_division : 0]);
+
+  if( Flash(ITEM_R_FREE_TIME) )
+    SEQ_LCD_PrintSpaces(5);
+  else if( gt->rep_division == GEN_DIV_FREE )
+    SEQ_LCD_PrintFormattedString("  %3d", gt->rep_free_div);
+  else
+    SEQ_LCD_PrintString("  ---");
+
+  if( Flash(ITEM_R_RAMP) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->ramp);
+
+  if( Flash(ITEM_R_PACE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->pace);
+
+  if( Flash(ITEM_R_MODE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintString((gt->flags & GEN_FLAG_TAIL) ? "Tail " : "Choke");
+
+  SEQ_LCD_PrintSpaces(5);
+
+  SEQ_LCD_PrintString("Vel");
+  for(i=0; i<8; ++i) {
+    if( i < n )
+      SEQ_LCD_PrintFormattedString(" %3d", velocities[i]);
+    else
+      SEQ_LCD_PrintSpaces(4);
+  }
+  SEQ_LCD_PrintSpaces(5);
+}
+
 static s32 LCD_Handler(u8 high_prio)
 {
   u8 visible_track = SEQ_UI_VisibleTrackGet();
@@ -728,6 +860,8 @@ static s32 LCD_Handler(u8 high_prio)
     LCD_Pitch(&gt);
   else if( view == VIEW_VOICE )
     LCD_Voice(visible_track, &gt);
+  else if( view == VIEW_REPEAT )
+    LCD_Repeat(&gt);
   else
     LCD_Rhythm(visible_track, &gt);
 

@@ -1,7 +1,7 @@
 /*
  * libgen - rhythm engine (steps, Euclidean pulses, manual pulses, rotate,
  * division, sustain), pitch (pitch menu, scales, transpose, harmony),
- * voicing/style and storage.
+ * voicing/style, note repeater and storage.
  *
  * Copyright (c) 2026 batguitars
  * SPDX-License-Identifier: MIT
@@ -95,6 +95,11 @@ void gen_track_init(gen_track_t *t)
   t->style = GEN_STYLE_FIXED;
   t->flags = 0;
   t->voicing = 0;
+  t->repeats = 0;
+  t->rep_division = GEN_DIV_1_32;
+  t->rep_free_div = GEN_PPQN / 8;
+  t->ramp = 0;
+  t->pace = 0;
 }
 
 void gen_track_sanitize(gen_track_t *t)
@@ -128,11 +133,23 @@ void gen_track_sanitize(gen_track_t *t)
   t->harmony_next = (uint8_t)(t->harmony_next % t->num_pitches);
   if( t->style >= GEN_STYLE_COUNT )
     t->style = GEN_STYLE_FIXED;
-  t->flags &= GEN_FLAG_MONO | GEN_FLAG_DOWN;
+  t->flags &= GEN_FLAG_MONO | GEN_FLAG_DOWN | GEN_FLAG_TAIL;
   if( t->voicing > GEN_VOICING_MAX )
     t->voicing = GEN_VOICING_MAX;
   else if( t->voicing < -GEN_VOICING_MAX )
     t->voicing = -GEN_VOICING_MAX;
+  if( t->repeats > GEN_REPEATS_INF )
+    t->repeats = GEN_REPEATS_INF;
+  if( t->rep_division >= GEN_DIV_COUNT )
+    t->rep_division = GEN_DIV_1_32;
+  if( t->rep_free_div < GEN_FREE_DIV_MIN )
+    t->rep_free_div = GEN_FREE_DIV_MIN;
+  else if( t->rep_free_div > GEN_FREE_DIV_MAX )
+    t->rep_free_div = GEN_FREE_DIV_MAX;
+  if( t->ramp > GEN_RAMP_MAX ) t->ramp = GEN_RAMP_MAX;
+  else if( t->ramp < -GEN_RAMP_MAX ) t->ramp = -GEN_RAMP_MAX;
+  if( t->pace > GEN_PACE_MAX ) t->pace = GEN_PACE_MAX;
+  else if( t->pace < -GEN_PACE_MAX ) t->pace = -GEN_PACE_MAX;
 }
 
 int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
@@ -155,25 +172,34 @@ int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
     a->harmony_next == b->harmony_next &&
     a->style == b->style &&
     a->flags == b->flags &&
-    a->voicing == b->voicing;
+    a->voicing == b->voicing &&
+    a->repeats == b->repeats &&
+    a->rep_division == b->rep_division &&
+    a->rep_free_div == b->rep_free_div &&
+    a->ramp == b->ramp &&
+    a->pace == b->pace;
+}
+
+static uint16_t div_ticks(uint8_t division, uint16_t free_div)
+{
+  if( division < GEN_DIV_FREE )
+    return division_ticks[division];
+  if( free_div < GEN_FREE_DIV_MIN )
+    return GEN_FREE_DIV_MIN;
+  if( free_div > GEN_FREE_DIV_MAX )
+    return GEN_FREE_DIV_MAX;
+  return free_div;
 }
 
 uint16_t gen_division_ticks(const gen_track_t *t)
 {
-  if( t->division < GEN_DIV_FREE )
-    return division_ticks[t->division];
-  if( t->free_div < GEN_FREE_DIV_MIN )
-    return GEN_FREE_DIV_MIN;
-  if( t->free_div > GEN_FREE_DIV_MAX )
-    return GEN_FREE_DIV_MAX;
-  return t->free_div;
+  return div_ticks(t->division, t->free_div);
 }
 
 /* 0..50 % scales linearly up to one division, 50..100 % linearly from one to
  * 16 divisions. Never shorter than one tick. */
-uint16_t gen_gate_length(const gen_track_t *t)
+static uint16_t gate_length(const gen_track_t *t, uint32_t div)
 {
-  uint32_t div = gen_division_ticks(t);
   uint32_t s = t->sustain > GEN_SUSTAIN_MAX ? GEN_SUSTAIN_MAX : t->sustain;
   uint32_t half = GEN_SUSTAIN_MAX / 2;
   uint32_t len;
@@ -188,6 +214,11 @@ uint16_t gen_gate_length(const gen_track_t *t)
   if( len > 0xffff )
     len = 0xffff;
   return (uint16_t)len;
+}
+
+uint16_t gen_gate_length(const gen_track_t *t)
+{
+  return gate_length(t, gen_division_ticks(t));
 }
 
 uint8_t gen_step_to_pos(const gen_track_t *t, uint8_t step)
@@ -509,22 +540,99 @@ int gen_pulse_notes(const gen_track_t *t, uint32_t pulse,
   return out;
 }
 
+/* ---- note repeater ---- */
+
+uint16_t gen_repeat_ticks(const gen_track_t *t)
+{
+  uint16_t ticks = div_ticks(t->rep_division, t->rep_free_div);
+  return ticks < GEN_REPEAT_MIN_TICKS ? GEN_REPEAT_MIN_TICKS : ticks;
+}
+
+uint16_t gen_repeat_gate(const gen_track_t *t, uint32_t interval)
+{
+  return gate_length(t, interval);
+}
+
+static uint32_t next_interval(const gen_track_t *t, uint32_t interval);
+
+int gen_repeat_preview(const gen_track_t *t, uint32_t *offsets,
+                       uint8_t *velocities, int max)
+{
+  uint32_t interval = (uint32_t)gen_repeat_ticks(t) << 8, at = 0;
+  int i, n = t->repeats == GEN_REPEATS_INF ? max : (t->repeats < max ? t->repeats : max);
+
+  for(i = 0; i < n; ++i) {
+    int v = t->velocity + t->ramp * (i + 1);
+    at += interval >> 8;
+    offsets[i] = at;
+    velocities[i] = (uint8_t)(v < 0 ? 0 : (v > 127 ? 127 : v));
+    interval = next_interval(t, interval);
+  }
+  return n;
+}
+
+void gen_repeats_stop(gen_state_t *s)
+{
+  int i;
+  for(i = 0; i < GEN_MAX_TAILS; ++i)
+    s->rep[i].active = 0;
+}
+
+int gen_repeats_active(const gen_state_t *s)
+{
+  int i, n = 0;
+  for(i = 0; i < GEN_MAX_TAILS; ++i)
+    n += s->rep[i].active ? 1 : 0;
+  return n;
+}
+
 void gen_state_reset(gen_state_t *s)
 {
   s->pos = -1;
   s->loops = 0;
   s->pulses = 0;
+  gen_repeats_stop(s);
 }
 
-int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
-             gen_event_t *events, int max_events)
+/* adds the notes of a pulse number as events */
+static int emit(const gen_track_t *t, uint32_t pulse, int velocity, uint16_t length,
+                gen_event_t *events, int count, int max_events)
 {
-  uint16_t div = gen_division_ticks(t);
+  uint8_t notes[GEN_MAX_PITCHES];
+  int i, n;
+
+  if( velocity < 1 )
+    return count; /* ramped down to silence */
+  if( velocity > 127 )
+    velocity = 127;
+
+  n = gen_pulse_notes(t, pulse, notes);
+  for(i = 0; i < n && count < max_events; ++i) {
+    events[count].note = notes[i];
+    events[count].velocity = (uint8_t)velocity;
+    events[count].length = length;
+    events[count].offset = 0;
+    ++count;
+  }
+  return count;
+}
+
+static uint32_t next_interval(const gen_track_t *t, uint32_t interval)
+{
+  uint32_t min = (uint32_t)GEN_REPEAT_MIN_TICKS << 8;
+  uint32_t max = (uint32_t)GEN_FREE_DIV_MAX << 8;
+  int pace = t->pace;
+  if( pace > GEN_PACE_MAX ) pace = GEN_PACE_MAX;
+  if( pace < -GEN_PACE_MAX ) pace = -GEN_PACE_MAX;
+  interval = (uint32_t)(((uint64_t)interval * (uint32_t)(200 + pace)) / 200u);
+  return interval < min ? min : (interval > max ? max : interval);
+}
+
+static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
+                     gen_event_t *events, int max_events)
+{
   unsigned steps = t->steps ? t->steps : 1;
   unsigned next;
-
-  if( tick % div != 0 )
-    return 0;
 
   /* advance; steps may have shrunk since the last step */
   next = (unsigned)(s->pos + 1);
@@ -537,23 +645,89 @@ int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
   }
   s->pos = (int16_t)next;
 
-  if( max_events < 1 || !gen_is_pulse(t, (uint8_t)next) )
+  if( !gen_is_pulse(t, (uint8_t)next) )
     return 0;
 
   {
-    uint8_t notes[GEN_MAX_PITCHES];
-    uint16_t length = gen_gate_length(t);
-    int i, count = gen_pulse_notes(t, s->pulses++, notes);
-    if( count > max_events )
-      count = max_events;
-    for(i = 0; i < count; ++i) {
-      events[i].note = notes[i];
-      events[i].velocity = t->velocity;
-      events[i].length = length;
-      events[i].offset = 0;
+    uint32_t pulse = s->pulses++;
+    uint16_t first = gen_repeat_ticks(t);
+    int i, slot = 0;
+
+    if( !(t->flags & GEN_FLAG_TAIL) )
+      gen_repeats_stop(s); /* choke */
+
+    if( t->repeats > 0 ) {
+      /* free slot, else the oldest chain */
+      for(i = 0; i < GEN_MAX_TAILS; ++i) {
+        if( !s->rep[i].active ) {
+          slot = i;
+          break;
+        }
+        if( s->rep[i].pulse < s->rep[slot].pulse )
+          slot = i;
+      }
+      s->rep[slot].active = 1;
+      s->rep[slot].done = 0;
+      s->rep[slot].pulse = pulse;
+      s->rep[slot].interval = (uint32_t)first << 8;
+      s->rep[slot].next = tick + first;
     }
-    return count;
+
+    return emit(t, pulse, t->velocity,
+                t->repeats > 0 ? gen_repeat_gate(t, first) : gen_gate_length(t),
+                events, 0, max_events);
   }
+}
+
+static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
+                       gen_event_t *events, int count, int max_events)
+{
+  int i;
+
+  for(i = 0; i < GEN_MAX_TAILS; ++i) {
+    gen_repeat_t *r = &s->rep[i];
+    uint32_t pulse, interval;
+    int velocity;
+
+    if( !r->active || (int32_t)(tick - r->next) < 0 )
+      continue;
+
+    if( t->repeats == 0 || (t->repeats != GEN_REPEATS_INF && r->done >= t->repeats) ) {
+      r->active = 0; /* the number of repeats was reduced meanwhile */
+      continue;
+    }
+
+    if( r->done < 255 )
+      ++r->done;
+    velocity = t->velocity + t->ramp * r->done;
+
+    /* choke: the style goes on through the repeats; tail: the notes of
+     * the origin pulse */
+    pulse = (t->flags & GEN_FLAG_TAIL) ? r->pulse : s->pulses++;
+
+    interval = next_interval(t, r->interval);
+    count = emit(t, pulse, velocity, gen_repeat_gate(t, interval >> 8), events, count, max_events);
+
+    if( t->repeats != GEN_REPEATS_INF && r->done >= t->repeats ) {
+      r->active = 0;
+    } else {
+      r->interval = interval;
+      r->next = tick + (interval >> 8);
+    }
+  }
+  return count;
+}
+
+int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
+             gen_event_t *events, int max_events)
+{
+  int count = 0;
+
+  if( max_events < 0 )
+    max_events = 0;
+  if( tick % gen_division_ticks(t) == 0 )
+    count = step_tick(t, s, tick, events, max_events);
+  return repeat_tick(t, s, tick, events, count, max_events);
 }
 
 /* ---- storage ---- */
@@ -606,6 +780,13 @@ size_t gen_track_pack(const gen_track_t *t, uint8_t *buf, size_t size)
   buf[42] = t->style;
   buf[43] = t->flags;
   buf[44] = (uint8_t)t->voicing;
+  /* version 4 */
+  buf[45] = t->repeats;
+  buf[46] = t->rep_division;
+  buf[47] = (uint8_t)(t->rep_free_div & 0xff);
+  buf[48] = (uint8_t)(t->rep_free_div >> 8);
+  buf[49] = (uint8_t)t->ramp;
+  buf[50] = (uint8_t)t->pace;
   return GEN_PACKED_SIZE;
 }
 
@@ -614,7 +795,8 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
   if( size < 1 || buf[0] < 1 || buf[0] > GEN_PACK_VERSION ||
       (buf[0] == 1 && size < GEN_PACKED_SIZE_V1) ||
       (buf[0] == 2 && size < GEN_PACKED_SIZE_V2) ||
-      (buf[0] == 3 && size < GEN_PACKED_SIZE) ) {
+      (buf[0] == 3 && size < GEN_PACKED_SIZE_V3) ||
+      (buf[0] == 4 && size < GEN_PACKED_SIZE) ) {
     gen_track_init(t);
     return -1;
   }
@@ -645,6 +827,13 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
     t->style = buf[42];
     t->flags = buf[43];
     t->voicing = (int8_t)buf[44];
+  }
+  if( buf[0] >= 4 ) {
+    t->repeats = buf[45];
+    t->rep_division = buf[46];
+    t->rep_free_div = (uint16_t)(buf[47] | (buf[48] << 8));
+    t->ramp = (int8_t)buf[49];
+    t->pace = (int8_t)buf[50];
   }
   gen_track_sanitize(t);
   return 0;

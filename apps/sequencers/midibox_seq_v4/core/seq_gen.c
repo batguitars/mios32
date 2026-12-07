@@ -118,6 +118,25 @@ u32 SEQ_GEN_PulseCountGet(u8 track)
 }
 
 
+// stops the running repeats of a track (UI task)
+s32 SEQ_GEN_RepeatsStop(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+  MIOS32_IRQ_Disable();
+  gen_repeats_stop(&gen_state[track]);
+  MIOS32_IRQ_Enable();
+  return 0;
+}
+
+s32 SEQ_GEN_RepeatsActive(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return 0;
+  return gen_repeats_active(&gen_state[track]);
+}
+
+
 /////////////////////////////////////////////////////////////////////////////
 // Called by SEQ_CORE_Tick() on each tick for a Gen track
 // muted: the track is muted (or otherwise silent), but keeps its position
