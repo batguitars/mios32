@@ -1,7 +1,8 @@
 /*
  * libgen - rhythm engine (steps, Euclidean pulses, manual pulses, rotate,
  * division, sustain), pitch (pitch menu, scales, transpose, harmony),
- * voicing/style, range/phrase, groove, note repeater, cycles and storage.
+ * voicing/style, range/phrase, groove, note repeater, cycles, random lanes
+ * and storage.
  *
  * Copyright (c) 2026 batguitars
  * SPDX-License-Identifier: MIT
@@ -783,6 +784,9 @@ void gen_state_reset(gen_state_t *s)
   s->loops = 0;
   s->pulses = 0;
   s->grid = 0;
+  s->cycle_shift = 0;
+  s->rng = 0;
+  memset(s->lane_pos, 0xff, sizeof(s->lane_pos));
   gen_repeats_stop(s);
 }
 
@@ -1013,16 +1017,350 @@ static const gen_track_t *effective(const gen_track_t *t, const gen_cycles_t *c,
   return t;
 }
 
+/* ---- random lanes ---- */
+
+static const char random_names[GEN_R_COUNT][6] = {
+  "Steps", "Pulse", "Cycl.", "Div.", "Vel.", "Pitch", "Scale",
+  "Sus.", "Rpts.", "Time", "Voic.", "Range", "Acc.", "Tim.",
+};
+
+const char *gen_random_name(uint8_t target)
+{
+  return target < GEN_R_COUNT ? random_names[target] : "?";
+}
+
+int gen_random_is_cycle(uint8_t target)
+{
+  return target <= GEN_R_SCALE;
+}
+
+static uint32_t hash32(uint32_t h)
+{
+  h ^= h >> 16;
+  h *= 0x7FEB352Du;
+  h ^= h >> 15;
+  h *= 0x846CA68Bu;
+  h ^= h >> 16;
+  return h;
+}
+
+static uint8_t lane_init_value(uint16_t seed, unsigned target, unsigned step)
+{
+  return (uint8_t)(hash32(seed * 0x10001u ^ (target << 8 | step) * 0x9E3779B1u) >> 24);
+}
+
+void gen_random_init(gen_random_t *r)
+{
+  memset(r, 0, sizeof(*r));
+  r->version = GEN_RANDOM_VERSION;
+  r->evolution = 0;
+  r->rate = GEN_DIV_1_16;
+  gen_random_reseed(r, 0x1234);
+}
+
+void gen_random_reseed(gen_random_t *r, uint16_t seed)
+{
+  unsigned n, i;
+  r->seed[0] = (uint8_t)seed;
+  r->seed[1] = (uint8_t)(seed >> 8);
+  for(n = 0; n < GEN_R_COUNT; ++n) {
+    r->lane[n].target = (uint8_t)n;
+    for(i = 0; i < GEN_LANE_STEPS; ++i)
+      r->lane[n].value[i] = lane_init_value(seed, n, i);
+  }
+}
+
+void gen_random_sanitize(gen_random_t *r)
+{
+  unsigned n;
+  if( r->version != GEN_RANDOM_VERSION ) {
+    gen_random_init(r);
+    return;
+  }
+  r->evolution = clamp_u8(r->evolution, 0, 100);
+  if( r->rate >= GEN_DIV_FREE )
+    r->rate = GEN_DIV_1_16;
+  for(n = 0; n < GEN_R_COUNT; ++n) {
+    int a = (int8_t)r->lane[n].amount;
+    gen_lane_t *l = &r->lane[n];
+    l->target = (uint8_t)n;
+    if( a > GEN_RANDOM_AMOUNT_MAX ) a = GEN_RANDOM_AMOUNT_MAX;
+    if( a < -GEN_RANDOM_AMOUNT_MAX ) a = -GEN_RANDOM_AMOUNT_MAX;
+    l->amount = (uint8_t)(int8_t)a;
+    l->phase = (uint8_t)(l->phase % GEN_LANE_STEPS);
+    l->slew = clamp_u8(l->slew, 0, 100);
+  }
+}
+
+int gen_random_amount(const gen_random_t *r, uint8_t target)
+{
+  int a;
+  if( target >= GEN_R_COUNT )
+    return 0;
+  a = (int8_t)r->lane[target].amount;
+  return a > GEN_RANDOM_AMOUNT_MAX ? GEN_RANDOM_AMOUNT_MAX :
+    (a < -GEN_RANDOM_AMOUNT_MAX ? -GEN_RANDOM_AMOUNT_MAX : a);
+}
+
+void gen_random_set_amount(gen_random_t *r, uint8_t target, int amount)
+{
+  if( target >= GEN_R_COUNT )
+    return;
+  if( amount > GEN_RANDOM_AMOUNT_MAX ) amount = GEN_RANDOM_AMOUNT_MAX;
+  if( amount < -GEN_RANDOM_AMOUNT_MAX ) amount = -GEN_RANDOM_AMOUNT_MAX;
+  r->lane[target].amount = (uint8_t)(int8_t)amount;
+}
+
+int gen_random_active(const gen_random_t *r)
+{
+  int n, k = 0;
+  for(n = 0; n < GEN_R_COUNT; ++n)
+    k += gen_random_amount(r, (uint8_t)n) != 0;
+  return k;
+}
+
+uint8_t gen_random_value(const gen_random_t *r, uint8_t target, uint8_t step)
+{
+  if( target >= GEN_R_COUNT )
+    return 0;
+  return r->lane[target].value[(step + r->lane[target].phase) % GEN_LANE_STEPS];
+}
+
+static uint32_t rate_ticks(const gen_random_t *r)
+{
+  return div_ticks(r->rate < GEN_DIV_FREE ? r->rate : GEN_DIV_1_16, 0);
+}
+
+uint8_t gen_random_pos(const gen_random_t *r, uint8_t target, const gen_state_t *s,
+                       uint32_t tick)
+{
+  if( gen_random_is_cycle(target) )
+    return (uint8_t)(s->loops % GEN_LANE_STEPS);
+  return (uint8_t)((tick / rate_ticks(r)) % GEN_LANE_STEPS);
+}
+
+/* lane value now, 0..255, with slew: glides from the previous lane step
+ * over 'slew' % of the lane step. frac = position in the lane step, 0..255.
+ * New lane steps may get new values (evolution). */
+static int lane_now(gen_random_t *r, gen_state_t *s, uint8_t target, uint32_t frac,
+                    uint8_t pos)
+{
+  gen_lane_t *l = &r->lane[target];
+  int v, prev;
+  uint32_t slew = l->slew > 100 ? 100 : l->slew;
+
+  if( s->lane_pos[target] != pos ) {
+    uint8_t old = s->lane_pos[target];
+    if( old < GEN_LANE_STEPS && r->evolution ) {
+      if( s->rng == 0 )
+        s->rng = hash32((uint32_t)r->seed[0] | (uint32_t)r->seed[1] << 8 | 0x10000u) | 1u;
+      s->rng ^= s->rng << 13;
+      s->rng ^= s->rng >> 17;
+      s->rng ^= s->rng << 5;
+      if( (s->rng >> 8) % 100u < r->evolution )
+        l->value[(old + l->phase) % GEN_LANE_STEPS] = (uint8_t)(s->rng >> 24);
+    }
+    s->lane_pos[target] = pos;
+  }
+
+  v = gen_random_value(r, target, pos);
+  if( slew == 0 )
+    return v;
+  prev = gen_random_value(r, target, (uint8_t)((pos + GEN_LANE_STEPS - 1) % GEN_LANE_STEPS));
+  /* cycle lanes keep their value for the whole loop: slew mixes in up to
+   * half of the previous value */
+  if( gen_random_is_cycle(target) )
+    return v + (prev - v) * (int)slew / 200;
+  {
+    uint32_t glide = slew * 256u / 100u; /* 0..256 */
+    if( frac >= glide )
+      return v;
+    return prev + (v - prev) * (int)frac / (int)glide;
+  }
+}
+
+/* per note value for poly lanes */
+static int note_value(int v, uint32_t pulse, int k)
+{
+  return (int)(hash32((uint32_t)v * 0x9E3779B1u ^ pulse * 0x85EBCA77u ^ (uint32_t)(k + 1) * 0xC2B2AE3Du) >> 24);
+}
+
+/* chance in % of a value 0..255 at an amount */
+static int lane_chance(int v, int amount)
+{
+  int a = amount < 0 ? -amount : amount;
+  return v * a / 255; /* 0..100 */
+}
+
+static int chance_hit(int v, int percent, uint32_t salt)
+{
+  return (int)(hash32((uint32_t)v * 0x27D4EB2Fu ^ salt * 0x165667B1u) % 100u) < percent;
+}
+
+static uint8_t random_division(uint8_t division, int amount, int v, uint32_t salt)
+{
+  static const uint8_t straight_of[GEN_DIV_FREE] = {
+    0, 7, 8, 9, 10, 11, 11,  /* 1/1..1/64 -> triplet */
+    1, 2, 3, 4, 5,           /* 1/3..1/48 -> straight */
+  };
+  if( division >= GEN_DIV_FREE || !chance_hit(v, lane_chance(v, amount), salt) )
+    return division;
+  if( amount < 0 )
+    return straight_of[division];
+  /* x2 (shorter steps) or /2 (longer), within its family */
+  if( hash32(salt ^ 0x5bd1e995u) & 1 ) {
+    if( division != GEN_DIV_1_64 && division != GEN_DIV_1_48 )
+      return (uint8_t)(division + 1);
+  } else if( division != GEN_DIV_1_1 && division != GEN_DIV_1_3 ) {
+    return (uint8_t)(division - 1);
+  }
+  return division;
+}
+
+/* active lanes, with their value now */
+typedef struct {
+  int16_t amount[GEN_R_COUNT];
+  int16_t value[GEN_R_COUNT];
+} lanes_now_t;
+
+static void lanes_read(gen_random_t *r, gen_state_t *s, const gen_track_t *t, uint32_t g,
+                       lanes_now_t *ln)
+{
+  uint8_t n;
+  uint32_t rt = rate_ticks(r);
+  (void)t;
+  for(n = 0; n < GEN_R_COUNT; ++n) {
+    uint32_t frac;
+    ln->amount[n] = (int16_t)gen_random_amount(r, n);
+    if( !ln->amount[n] )
+      continue;
+    frac = gen_random_is_cycle(n) ? 0 : (g % rt) * 256u / rt;
+    ln->value[n] = (int16_t)lane_now(r, s, n, frac, gen_random_pos(r, n, s, g));
+  }
+}
+
+/* parameters changed by the lanes (not per note) */
+static void random_track(const gen_track_t *t, const lanes_now_t *ln, uint32_t loops,
+                         uint32_t rstep, gen_track_t *out)
+{
+  int a, v, d;
+  *out = *t;
+
+  if( (a = ln->amount[GEN_R_STEPS]) != 0 ) {
+    v = ln->value[GEN_R_STEPS];
+    if( a < 0 )
+      d = -(v * -a * (t->steps - GEN_MIN_STEPS) / (255 * 100));
+    else
+      d = v * a * (t->steps < GEN_MAX_STEPS - t->steps ? t->steps : GEN_MAX_STEPS - t->steps) / (255 * 100);
+    out->steps = clamp_u8(t->steps + d, GEN_MIN_STEPS, GEN_MAX_STEPS);
+  }
+  if( (a = ln->amount[GEN_R_PULSES]) != 0 ) {
+    v = ln->value[GEN_R_PULSES];
+    if( a < 0 )
+      d = -(v * -a * t->pulses / (255 * 100));
+    else
+      d = v * a * (out->steps > t->pulses ? out->steps - t->pulses : 0) / (255 * 100);
+    out->pulses = clamp_u8(t->pulses + d, 0, out->steps);
+  }
+  if( (a = ln->amount[GEN_R_DIVISION]) != 0 )
+    out->division = random_division(t->division, a, ln->value[GEN_R_DIVISION], loops * 2u + 1u);
+  if( (a = ln->amount[GEN_R_SCALE]) != 0 ) {
+    v = ln->value[GEN_R_SCALE];
+    if( chance_hit(v, lane_chance(v, a), loops * 2u + 2u) ) {
+      if( a < 0 && t->scale == GEN_SCALE_MAJOR ) {
+        out->scale = GEN_SCALE_MINOR;  /* relative minor */
+        out->root = (uint8_t)((t->root + 9) % 12);
+      } else if( a < 0 && t->scale == GEN_SCALE_MINOR ) {
+        out->scale = GEN_SCALE_MAJOR;  /* relative major */
+        out->root = (uint8_t)((t->root + 3) % 12);
+      } else {
+        out->root = (uint8_t)((t->root + ((v & 1) ? 7 : 5)) % 12); /* fifth up/down */
+      }
+    }
+  }
+  if( (a = ln->amount[GEN_R_REPEATS]) != 0 && t->repeats != GEN_REPEATS_INF ) {
+    v = ln->value[GEN_R_REPEATS];
+    if( a < 0 )
+      d = -(v * -a * t->repeats / (255 * 100));
+    else
+      d = v * a * 16 / (255 * 100);
+    out->repeats = clamp_u8(t->repeats + d, 0, GEN_REPEATS_MAX);
+  }
+  if( (a = ln->amount[GEN_R_TIME]) != 0 )
+    out->rep_division = random_division(t->rep_division, a, ln->value[GEN_R_TIME], rstep * 2u + 1u);
+  if( (a = ln->amount[GEN_R_VOICING]) != 0 ) {
+    v = ln->value[GEN_R_VOICING];
+    if( a > 0 ) {
+      d = (v - 128) * a * 8 / (128 * 100);
+      out->voicing = (int8_t)(t->voicing + d < -GEN_VOICING_MAX ? -GEN_VOICING_MAX :
+                              (t->voicing + d > GEN_VOICING_MAX ? GEN_VOICING_MAX : t->voicing + d));
+    } else if( chance_hit(v, lane_chance(v, a), rstep * 2u + 2u) ) {
+      out->style = (uint8_t)(v % GEN_STYLE_COUNT);
+    }
+  }
+}
+
+/* per note changes of the events of a pulse */
+static void random_notes(const gen_track_t *t, const lanes_now_t *ln, uint32_t pulse,
+                         gen_event_t *ev, int n)
+{
+  int k;
+  for(k = 0; k < n; ++k) {
+    gen_event_t *e = &ev[k];
+    int a, v, steps = 0, vel = e->velocity;
+
+#define LANE_V(id) (ln->amount[id] > 0 ? note_value(ln->value[id], pulse, k) : ln->value[id])
+    if( (a = ln->amount[GEN_R_VELOCITY]) != 0 ) {
+      v = LANE_V(GEN_R_VELOCITY);
+      vel -= vel * v * (a < 0 ? -a : a) / (255 * 100);
+    }
+    if( (a = ln->amount[GEN_R_ACCENT]) != 0 ) {
+      v = LANE_V(GEN_R_ACCENT);
+      vel += (v - 128) * (a < 0 ? -a : a) * 64 / (128 * 100);
+    }
+    if( (a = ln->amount[GEN_R_PITCH]) != 0 ) {
+      v = LANE_V(GEN_R_PITCH);
+      steps += (v - 128) * (a < 0 ? -a : a) * 7 / (128 * 100);
+    }
+    if( (a = ln->amount[GEN_R_RANGE]) != 0 ) {
+      v = LANE_V(GEN_R_RANGE);
+      steps += (v - 128) * (a < 0 ? -a : a) * 7 / (128 * 100);
+    }
+    if( (a = ln->amount[GEN_R_SUSTAIN]) != 0 ) {
+      int len;
+      v = LANE_V(GEN_R_SUSTAIN);
+      len = e->length - e->length * v * (a < 0 ? -a : a) / (255 * 100);
+      e->length = (uint16_t)(len < 1 ? 1 : len);
+    }
+    if( (a = ln->amount[GEN_R_TIMING]) != 0 ) {
+      int off;
+      v = LANE_V(GEN_R_TIMING);
+      off = e->offset + v * (a < 0 ? -a : a) * (GEN_PPQN / 8) / (255 * 100);
+      e->offset = (uint16_t)(off > 0xffff ? 0xffff : off);
+    }
+#undef LANE_V
+    if( steps ) {
+      int note = gen_scale_shift(t, e->note, steps);
+      if( note >= 0 )
+        e->note = (uint8_t)note;
+    }
+    e->velocity = (uint8_t)(vel < 1 ? 1 : (vel > 127 ? 127 : vel));
+  }
+}
+
 #define MAX_CATCH_UP (16 * GEN_PPQN) /* grid ticks processed in one call at most */
 
-int gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
-                    uint32_t tick, gen_event_t *events, int max_events)
+int gen_tick_full(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
+                  gen_state_t *s, uint32_t tick, gen_event_t *events, int max_events)
 {
-  gen_track_t buf;
+  gen_track_t buf, rbuf;
+  lanes_now_t ln;
   const gen_track_t *e = effective(t, c, s, &buf);
   uint32_t target = tick + gen_lookahead(e);
   int count = 0;
 
+  if( r && !gen_random_active(r) )
+    r = NULL;
   if( max_events < 0 )
     max_events = 0;
   if( (int32_t)(target - s->grid) > MAX_CATCH_UP )
@@ -1031,17 +1369,48 @@ int gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
   /* the lookahead may have shrunk: then the grid is ahead and waits */
   while( (int32_t)(target - s->grid) >= 0 ) {
     uint32_t g = s->grid++;
-    if( g % gen_division_ticks(e) == 0 ) {
-      uint32_t loops = s->loops;
-      advance(e, s);
-      if( c && s->loops != loops )
-        e = effective(t, c, s, &buf); /* the next cycle starts */
-      if( !(c && gen_cycle_muted(c, gen_cycle_current(c, s))) )
-        count = step_tick(e, s, g, tick, events, count, max_events);
+    const gen_track_t *cur = e;
+    if( r ) {
+      lanes_read(r, s, e, g, &ln);
+      random_track(e, &ln, s->loops, g / rate_ticks(r), &rbuf);
+      cur = &rbuf;
     }
-    count = repeat_tick(e, s, g, tick, events, count, max_events);
+    if( g % gen_division_ticks(cur) == 0 ) {
+      uint32_t loops = s->loops;
+      advance(cur, s);
+      if( s->loops != loops ) {
+        /* the next cycle starts: random may skip or repeat one */
+        if( r && c && ln.amount[GEN_R_CYCLES] ) {
+          int a = ln.amount[GEN_R_CYCLES], v;
+          lanes_read(r, s, e, g, &ln);
+          v = ln.value[GEN_R_CYCLES];
+          if( chance_hit(v, lane_chance(v, a), s->loops) )
+            s->cycle_shift += a < 0 ? -1 : 1;
+        }
+        e = effective(t, c, s, &buf);
+        cur = e;
+        if( r ) {
+          lanes_read(r, s, e, g, &ln);
+          random_track(e, &ln, s->loops, g / rate_ticks(r), &rbuf);
+          cur = &rbuf;
+        }
+      }
+      if( !(c && gen_cycle_muted(c, gen_cycle_current(c, s))) ) {
+        int before = count;
+        count = step_tick(cur, s, g, tick, events, count, max_events);
+        if( r && count > before )
+          random_notes(cur, &ln, s->pulses, &events[before], count - before);
+      }
+    }
+    count = repeat_tick(cur, s, g, tick, events, count, max_events);
   }
   return count;
+}
+
+int gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
+                    uint32_t tick, gen_event_t *events, int max_events)
+{
+  return gen_tick_full(t, c, NULL, s, tick, events, max_events);
 }
 
 int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
@@ -1195,8 +1564,9 @@ void gen_cycles_sanitize(gen_cycles_t *c)
 
 uint8_t gen_cycle_current(const gen_cycles_t *c, const gen_state_t *s)
 {
-  uint32_t n = c->num_cycles < 1 ? 1 : (c->num_cycles > GEN_MAX_CYCLES ? GEN_MAX_CYCLES : c->num_cycles);
-  return (uint8_t)(s->loops % n);
+  int64_t n = c->num_cycles < 1 ? 1 : (c->num_cycles > GEN_MAX_CYCLES ? GEN_MAX_CYCLES : c->num_cycles);
+  int64_t k = ((int64_t)s->loops + s->cycle_shift) % n;
+  return (uint8_t)(k < 0 ? k + n : k);
 }
 
 int gen_cycle_muted(const gen_cycles_t *c, uint8_t slot)

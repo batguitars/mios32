@@ -100,8 +100,9 @@ s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt)
 }
 
 
-// the libgen block must end before the cycles
+// the libgen block must end before the cycles, the cycles before the lanes
 typedef char seq_gen_storage_check[(2 + GEN_PACKED_SIZE <= SEQ_GEN_CYCLES_OFFSET &&
+				    SEQ_GEN_CYCLES_OFFSET + 2 + sizeof(gen_cycles_t) <= SEQ_GEN_RANDOM_OFFSET &&
 				    SEQ_GEN_STORAGE_SIZE <= sizeof(seq_par_layer_value[0])) ? 1 : -1];
 
 // cycles in the parameter layer memory, NULL if there are none
@@ -146,6 +147,56 @@ s32 SEQ_GEN_CycleCurrentGet(u8 track)
     return 0;
   const gen_cycles_t *c = CyclesPtr(track);
   return c ? gen_cycle_current(c, &gen_state[track]) : 0;
+}
+
+
+// random lanes in the parameter layer memory, NULL if there are none.
+// Not const: playback changes the lane values (evolution).
+static gen_random_t *RandomPtr(u8 track)
+{
+  u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_RANDOM_OFFSET];
+  if( mem[0] != SEQ_GEN_STORAGE_MAGIC0 || mem[1] != SEQ_GEN_RANDOM_MAGIC1 )
+    return NULL;
+  return (gen_random_t *)&mem[2]; // only bytes: no alignment needed
+}
+
+s32 SEQ_GEN_RandomGet(u8 track, gen_random_t *r)
+{
+  const gen_random_t *p = (track < SEQ_CORE_NUM_TRACKS) ? RandomPtr(track) : NULL;
+  if( !p ) {
+    gen_random_init(r);
+    gen_random_reseed(r, (u16)(0x1234 + 0x101 * track)); // other lanes per track
+    return 0;
+  }
+  MIOS32_IRQ_Disable(); // consistent copy (evolution)
+  memcpy(r, p, sizeof(gen_random_t));
+  MIOS32_IRQ_Enable();
+  gen_random_sanitize(r);
+  return 1;
+}
+
+s32 SEQ_GEN_RandomSet(u8 track, const gen_random_t *r)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+
+  u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_RANDOM_OFFSET];
+  MIOS32_IRQ_Disable();
+  mem[0] = SEQ_GEN_STORAGE_MAGIC0;
+  mem[1] = SEQ_GEN_RANDOM_MAGIC1;
+  memcpy(&mem[2], r, sizeof(gen_random_t));
+  MIOS32_IRQ_Enable();
+
+  return 0; // no error
+}
+
+s32 SEQ_GEN_RandomPosGet(u8 track, u8 target)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return 0;
+  gen_random_t r;
+  SEQ_GEN_RandomGet(track, &r);
+  return gen_random_pos(&r, target, &gen_state[track], gen_last_tick[track]);
 }
 
 
@@ -221,7 +272,8 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
   gen_event_t events[SEQ_GEN_MAX_EVENTS];
   s16 prev_pos = s->pos;
   gen_last_tick[track] = rel_tick / TICKS_PER_GEN_TICK;
-  int num_events = gen_tick_cycles(&gt, CyclesPtr(track), s, gen_last_tick[track], events, SEQ_GEN_MAX_EVENTS);
+  int num_events = gen_tick_full(&gt, CyclesPtr(track), RandomPtr(track), s, gen_last_tick[track],
+				 events, SEQ_GEN_MAX_EVENTS);
 
   if( s->pos != prev_pos ) {
     t->step = (u8)s->pos; // for the UI (step LEDs, track position)

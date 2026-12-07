@@ -28,12 +28,15 @@
 // memory (seq_par_layer_value[track]). Bank files save that memory as it is,
 // so patterns, copy/paste and undo keep the Gen parameters without a file
 // format change. Layout: 'G', 'N', then the libgen block; at offset 128
-// 'G', 'C' and the cycles (gen_cycles_t, only bytes: used in place).
+// 'G', 'C' and the cycles, at offset 384 'G', 'R' and the random lanes
+// (gen_cycles_t and gen_random_t have only bytes: used in place).
 #define SEQ_GEN_STORAGE_MAGIC0   'G'
 #define SEQ_GEN_STORAGE_MAGIC1   'N'
 #define SEQ_GEN_CYCLES_OFFSET    128
 #define SEQ_GEN_CYCLES_MAGIC1    'C'
-#define SEQ_GEN_STORAGE_SIZE     (SEQ_GEN_CYCLES_OFFSET + 2 + sizeof(gen_cycles_t))
+#define SEQ_GEN_RANDOM_OFFSET    384
+#define SEQ_GEN_RANDOM_MAGIC1    'R'
+#define SEQ_GEN_STORAGE_SIZE     (SEQ_GEN_RANDOM_OFFSET + 2 + sizeof(gen_random_t))
 
 // maximum number of notes a Gen track plays at once
 #define SEQ_GEN_MAX_EVENTS       32 // pulse + repeats of up to 4 chains
@@ -55,6 +58,12 @@ extern s32 SEQ_GEN_CyclesGet(u8 track, gen_cycles_t *c);
 extern s32 SEQ_GEN_CyclesSet(u8 track, const gen_cycles_t *c);
 // cycle slot that plays now
 extern s32 SEQ_GEN_CycleCurrentGet(u8 track);
+
+// random lanes (defaults with a seed per track if there are none)
+extern s32 SEQ_GEN_RandomGet(u8 track, gen_random_t *r);
+extern s32 SEQ_GEN_RandomSet(u8 track, const gen_random_t *r);
+// lane step of a target that plays now (0..15)
+extern s32 SEQ_GEN_RandomPosGet(u8 track, u8 target);
 
 // played step of a Gen track (0..steps-1), -1 if it hasn't played yet
 extern s32 SEQ_GEN_PlayedStepGet(u8 track);

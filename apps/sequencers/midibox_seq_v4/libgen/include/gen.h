@@ -206,6 +206,55 @@ typedef struct {
   uint8_t  edit[GEN_MAX_CYCLE_EDITS][3]; /* slot, gen_param_t, value */
 } gen_cycles_t;
 
+/* ---- random lanes ----
+ * A lane is a 16-step sequence of random values (0..255) for one target.
+ * Cycle lanes move one step per loop of the track, rate lanes one step per
+ * 'rate' division. The amount (-100..100) sets the depth; its sign selects
+ * the behaviour (see gen_random_name()/README): for note targets + = each
+ * note differently (poly), - = all notes equally (mono). Only bytes, no
+ * padding: hosts may store the struct as it is. Playback changes the lane
+ * values (evolution). */
+typedef enum {
+  /* cycle lanes */
+  GEN_R_STEPS = 0,  /* - fewer, + more steps */
+  GEN_R_PULSES,     /* - fewer, + more pulses */
+  GEN_R_CYCLES,     /* - chance to repeat the cycle, + to skip the next one */
+  GEN_R_DIVISION,   /* - chance straight <-> triplet, + chance x2 or /2 */
+  GEN_R_VELOCITY,   /* lower velocity of the notes */
+  GEN_R_PITCH,      /* transpose the notes +/-7 scale steps */
+  GEN_R_SCALE,      /* - chance relative major/minor, + root a fifth up/down */
+  /* rate lanes */
+  GEN_R_SUSTAIN,    /* shorter notes */
+  GEN_R_REPEATS,    /* - fewer, + more repeats */
+  GEN_R_TIME,       /* repeat time, like GEN_R_DIVISION */
+  GEN_R_VOICING,    /* - chance of another style, + voicing +/-8 */
+  GEN_R_RANGE,      /* move the notes +/-7 scale steps */
+  GEN_R_ACCENT,     /* velocity +/-64 */
+  GEN_R_TIMING,     /* later notes, up to 1/32 */
+  GEN_R_COUNT
+} gen_rtarget_t;
+
+#define GEN_LANE_STEPS       16
+#define GEN_RANDOM_VERSION   1
+#define GEN_RANDOM_AMOUNT_MAX 100
+
+typedef struct {
+  uint8_t  target;                 /* gen_rtarget_t (= its index in gen_random_t) */
+  uint8_t  amount;                 /* int8 -100..100 */
+  uint8_t  phase;                  /* 0..15: lane read shifted by steps */
+  uint8_t  slew;                   /* 0..100 % of a lane step to glide */
+  uint8_t  value[GEN_LANE_STEPS];
+} gen_lane_t;
+
+typedef struct {
+  uint8_t  version;                /* GEN_RANDOM_VERSION */
+  uint8_t  evolution;              /* 0..100 % chance a lane step gets a new value */
+  uint8_t  rate;                   /* rate lanes: division (not GEN_DIV_FREE) */
+  uint8_t  seed[2];                /* for new lanes (little endian) */
+  uint8_t  reserved;
+  gen_lane_t lane[GEN_R_COUNT];    /* lane[n] belongs to target n */
+} gen_random_t;
+
 /* One chain of repeats after a pulse. */
 typedef struct {
   uint8_t  active;
@@ -224,6 +273,9 @@ typedef struct {
   uint32_t pulses;     /* pulses played since the reset (drives the style) */
   uint32_t grid;       /* next grid tick to process (runs ahead by the lookahead) */
   gen_repeat_t rep[GEN_MAX_TAILS];
+  int32_t  cycle_shift; /* cycles skipped (+) or repeated (-) by random */
+  uint32_t rng;         /* random evolution */
+  uint8_t  lane_pos[GEN_R_COUNT]; /* lane step read last, 0xff: none yet */
 } gen_state_t;
 
 /* One note produced by gen_tick(). */
@@ -422,6 +474,28 @@ int      gen_cycle_store(gen_cycles_t *c, uint8_t slot, const gen_track_t *t,
 void     gen_cycles_follow(gen_cycles_t *c, const gen_track_t *before,
                            const gen_track_t *after);
 
+/* ---- random lanes ---- */
+
+/* Short name (max. 5 characters). */
+const char *gen_random_name(uint8_t target);
+/* 1 if the lane moves per loop of the track, 0 if per rate division. */
+int      gen_random_is_cycle(uint8_t target);
+
+void     gen_random_init(gen_random_t *r);
+void     gen_random_sanitize(gen_random_t *r);
+/* New values for all lanes from a seed. */
+void     gen_random_reseed(gen_random_t *r, uint16_t seed);
+/* Amount of a target; 0 switches the lane off. */
+int      gen_random_amount(const gen_random_t *r, uint8_t target);
+void     gen_random_set_amount(gen_random_t *r, uint8_t target, int amount);
+/* Number of targets with an amount != 0. */
+int      gen_random_active(const gen_random_t *r);
+/* Lane value 0..255 at a lane step, with the phase (no slew). */
+uint8_t  gen_random_value(const gen_random_t *r, uint8_t target, uint8_t step);
+/* Lane step that plays now (0..15) for the state and tick. */
+uint8_t  gen_random_pos(const gen_random_t *r, uint8_t target, const gen_state_t *s,
+                        uint32_t tick);
+
 /* ---- playback ---- */
 void     gen_state_reset(gen_state_t *s);
 
@@ -436,6 +510,11 @@ int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
 /* Like gen_tick(), with cycles (c may be NULL). */
 int      gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
                          uint32_t tick, gen_event_t *events, int max_events);
+
+/* Like gen_tick(), with cycles and random lanes (c and r may be NULL).
+ * Evolution changes the lane values in r. */
+int      gen_tick_full(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
+                       gen_state_t *s, uint32_t tick, gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
 #define GEN_PACK_VERSION    6

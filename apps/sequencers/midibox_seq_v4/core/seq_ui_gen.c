@@ -2,7 +2,7 @@
 /*
  * Gen track page
  *
- * Seven views, SELECT switches to the next one:
+ * Eight views, SELECT switches to the next one:
  *
  * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
  *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
@@ -36,6 +36,12 @@
  *   all views show and change its parameters ("CyN" instead of "Trk.");
  *   outside of cycle edit, changes apply to all cycles relatively. Manual
  *   pulses and the user scale are the same in all cycles.
+ *
+ * Random: GP encoders 2-7 edit the lane (target), its amount (-100..100,
+ *   the sign selects the behaviour, e.g. mono/poly), phase and slew, and
+ *   the evolution and rate of all lanes of the track. GP buttons 1-14
+ *   select the lane, GP16 makes new lane values. LEDs: lanes in use, the
+ *   selected one flashes. The right LCD shows the lane values (0-9).
  *
  * ==========================================================================
  *
@@ -74,7 +80,8 @@
 #define VIEW_REPEAT        4
 #define VIEW_GROOVE        5
 #define VIEW_CYCLE         6
-#define NUM_VIEWS          7
+#define VIEW_RANDOM        7
+#define NUM_VIEWS          8
 
 // rhythm view
 #define NUM_RHYTHM_ITEMS   9
@@ -136,6 +143,15 @@
 #define ITEM_C_EDIT        2
 #define ITEM_C_ACTION      3
 
+// random view
+#define NUM_RANDOM_ITEMS   7
+#define ITEM_R_TARGET      1
+#define ITEM_R_AMOUNT      2
+#define ITEM_R_PHASE       3
+#define ITEM_R_SLEW        4
+#define ITEM_R_EVOLUTION   5
+#define ITEM_R_RATE        6
+
 #define ACTION_EDIT        0
 #define ACTION_MUTE        1
 #define ACTION_CLEAR       2
@@ -169,6 +185,7 @@ static s8 harmony_moves;         // shown while the harmony encoder is turned
 static s8 edit_cycle = -1;       // cycle slot edited, -1: changes go to all cycles
 static u8 cycle_action = ACTION_EDIT;
 static s8 copy_source = -1;      // ACTION_COPY: source slot chosen
+static u8 random_target = GEN_R_PITCH; // lane shown in the random view
 
 static const char action_names[NUM_ACTIONS][6] = { "Edit ", "Mute ", "Clear", "Copy " };
 
@@ -189,6 +206,7 @@ static u8 NumItems(void)
   if( view == VIEW_PHRASE ) return NUM_PHRASE_ITEMS;
   if( view == VIEW_GROOVE ) return NUM_GROOVE_ITEMS;
   if( view == VIEW_CYCLE ) return NUM_CYCLE_ITEMS;
+  if( view == VIEW_RANDOM ) return NUM_RANDOM_ITEMS;
   return NUM_RHYTHM_ITEMS;
 }
 
@@ -453,6 +471,20 @@ static s32 LED_Handler(u16 *gp_leds)
     *gp_leds = 0;
     return 0;
   }
+  if( view == VIEW_RANDOM ) {
+    // lanes in use, the selected one flashes
+    gen_random_t r;
+    SEQ_GEN_RandomGet(visible_track, &r);
+    u16 leds = 0;
+    int i;
+    for(i=0; i<GEN_R_COUNT; ++i)
+      if( gen_random_amount(&r, i) )
+	leds |= 1 << i;
+    if( ui_cursor_flash )
+      leds ^= 1 << random_target;
+    *gp_leds = leds;
+    return 0;
+  }
   if( view == VIEW_CYCLE ) {
     // active slots, playing slot inverted, edited slot flashes
     gen_cycles_t c;
@@ -547,6 +579,44 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
       return 1;
     }
     return 0;
+  }
+
+  // random view: lane selection, lane and track settings of all selected tracks
+  if( view == VIEW_RANDOM ) {
+    if( ui_selected_item == ITEM_R_TARGET ) {
+      random_target = IncValue(random_target, 0, GEN_R_COUNT - 1, incrementer, 0);
+      return 1;
+    }
+    for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+      if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
+	continue;
+      gen_random_t r;
+      SEQ_GEN_RandomGet(track, &r);
+      gen_lane_t *l = &r.lane[random_target];
+      switch( ui_selected_item ) {
+      case ITEM_R_AMOUNT:
+	gen_random_set_amount(&r, random_target,
+			      IncValue(gen_random_amount(&r, random_target), -GEN_RANDOM_AMOUNT_MAX, GEN_RANDOM_AMOUNT_MAX, incrementer, 0));
+	break;
+      case ITEM_R_PHASE:
+	l->phase = IncValue(l->phase, 0, GEN_LANE_STEPS - 1, incrementer, 1);
+	break;
+      case ITEM_R_SLEW:
+	l->slew = IncValue(l->slew, 0, 100, incrementer, 0);
+	break;
+      case ITEM_R_EVOLUTION:
+	r.evolution = IncValue(r.evolution, 0, 100, incrementer, 0);
+	break;
+      case ITEM_R_RATE:
+	r.rate = IncValue(r.rate, 0, GEN_DIV_FREE - 1, incrementer, 0);
+	break;
+      default:
+	continue;
+      }
+      SEQ_GEN_RandomSet(track, &r);
+      changed = 1;
+    }
+    return changed;
   }
 
   // relative change on all selected Gen tracks (or their edited cycle)
@@ -659,6 +729,27 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
       return 0;
     if( view == VIEW_CYCLE )
       return CycleButton((u8)button);
+    if( view == VIEW_RANDOM ) {
+      if( (int)button < (int)GEN_R_COUNT ) {
+	random_target = (u8)button;
+	return 1;
+      }
+      if( button != SEQ_UI_BUTTON_GP16 )
+	return 0;
+      // new lane values for all selected Gen tracks
+      u8 track;
+      for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+	if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
+	  continue;
+	gen_random_t r;
+	SEQ_GEN_RandomGet(track, &r);
+	u16 seed = (u16)(MIOS32_TIMESTAMP_Get() ^ (SEQ_BPM_TickGet() << 4) ^ (track * 0x3d1));
+	gen_random_reseed(&r, seed);
+	SEQ_GEN_RandomSet(track, &r);
+      }
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Random lanes:", "new values");
+      return 1;
+    }
     if( view == VIEW_REPEAT ) {
       if( button != SEQ_UI_BUTTON_GP16 )
 	return 0;
@@ -1262,6 +1353,75 @@ static void LCD_Cycle(u8 visible_track)
   SEQ_LCD_PrintSpaces(7);
 }
 
+static void LCD_Random(u8 visible_track)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk. Lane Amnt Phs. Slew Evo. Rate      Pitch lane (cycle),  3 lanes used
+  // G1T1 Pitch -100   3   50%   0% 1/16       2 9 0>4 7 1 8 3 5 5 0 9 2 6 1 7  New
+
+  int i;
+  gen_random_t r;
+  SEQ_GEN_RandomGet(visible_track, &r);
+  const gen_lane_t *l = &r.lane[random_target];
+  int amount = gen_random_amount(&r, random_target);
+
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Trk. Lane Amnt Phs. Slew Evo. Rate      ");
+  SEQ_LCD_PrintFormattedString("%-5s lane (%s), %2d lanes used       ",
+			       gen_random_name(random_target),
+			       gen_random_is_cycle(random_target) ? "cycle" : "rate ",
+			       gen_random_active(&r));
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+
+  if( Flash(ITEM_R_TARGET) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString("%-5s", gen_random_name(random_target));
+
+  if( Flash(ITEM_R_AMOUNT) )
+    SEQ_LCD_PrintSpaces(5);
+  else if( amount == 0 )
+    SEQ_LCD_PrintString("  off");
+  else
+    SEQ_LCD_PrintFormattedString(" %+4d", amount); // names fill 5 characters
+
+  if( Flash(ITEM_R_PHASE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %3d ", l->phase);
+
+  if( Flash(ITEM_R_SLEW) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %3d%%", l->slew);
+
+  if( Flash(ITEM_R_EVOLUTION) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %3d%%", r.evolution);
+
+  if( Flash(ITEM_R_RATE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %s", division_names[r.rate < GEN_DIV_COUNT ? r.rate : 0]);
+
+  SEQ_LCD_PrintSpaces(5);
+
+  // lane values 0-9, the playing lane step as '>'
+  int now = SEQ_BPM_IsRunning() ? SEQ_GEN_RandomPosGet(visible_track, random_target) : -1;
+  SEQ_LCD_PrintChar(' ');
+  for(i=0; i<GEN_LANE_STEPS; ++i) {
+    SEQ_LCD_PrintChar((i == now) ? '>' : ' ');
+    SEQ_LCD_PrintChar('0' + gen_random_value(&r, random_target, i) * 10 / 256);
+  }
+  SEQ_LCD_PrintString("  New  ");
+}
+
 static s32 LCD_Handler(u8 high_prio)
 {
   u8 visible_track = SEQ_UI_VisibleTrackGet();
@@ -1298,6 +1458,8 @@ static s32 LCD_Handler(u8 high_prio)
     LCD_Groove(&gt);
   else if( view == VIEW_CYCLE )
     LCD_Cycle(visible_track);
+  else if( view == VIEW_RANDOM )
+    LCD_Random(visible_track);
   else
     LCD_Rhythm(visible_track, &gt);
 

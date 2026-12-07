@@ -459,6 +459,8 @@ static int file_exists(const char *fat_path)
 // page, set 5 pulses on the Gen page, add a manual pulse with GP button 3,
 // play and check the notes and their timing at the track's port. The other
 // tracks are muted meanwhile; mode, port, channel and mutes are restored.
+typedef struct { u32 tick; u8 note; } rec_note_t;
+
 static int selftest_gen(void)
 {
   int failed = 0;
@@ -873,6 +875,7 @@ static int selftest_gen(void)
          (cyc_lcd_ok && cy.num_cycles == 2) ? "ok  " : "FAIL", cy.num_cycles, line0, line);
   failed |= !(cyc_lcd_ok && cy.num_cycles == 2);
 
+  click_button(seq_hwcfg_button.select); // random view
   click_button(seq_hwcfg_button.select); // rhythm view
   run_ms(100);
   gen_track_t base;
@@ -923,7 +926,8 @@ static int selftest_gen(void)
   run_ms(100);
   EMU_INPUT_EncoderAdd(3, -2);
   run_ms(50);
-  click_button(seq_hwcfg_button.select);
+  click_button(seq_hwcfg_button.select); // random view
+  click_button(seq_hwcfg_button.select); // rhythm view
   run_ms(50);
   EMU_INPUT_EncoderAdd(9, -1);
   run_ms(100);
@@ -959,6 +963,78 @@ static int selftest_gen(void)
   }
   EMU_INPUT_EncoderAdd(4, -2); // action Edit again
   run_ms(50);
+
+  // random view (SELECT): pitch lane (default) amount -100 (GP3): every
+  // loop moves the notes, the timing stays. Cycles off meanwhile.
+  {
+    gen_cycles_t cy_saved, one;
+    SEQ_GEN_CyclesGet(track, &cy_saved);
+    gen_cycles_init(&one);
+    one.num_cycles = 1;
+    SEQ_GEN_CyclesSet(track, &one);
+
+    rec_note_t plain[128], rnd[128];
+    int np = 0, nr = 0;
+    for(int pass=0; pass<2; ++pass) {
+      if( pass == 1 ) {
+        click_button(seq_hwcfg_button.select);
+        run_ms(100);
+        EMU_INPUT_EncoderAdd(3, -100);
+        run_ms(100);
+      }
+      EMU_MIDI_TxCaptureStart(USB0);
+      EMU_MIDI_TerminalInput("play");
+      run_ms(4500);
+      EMU_MIDI_TerminalInput("stop");
+      run_ms(200);
+      n = EMU_MIDI_TxCaptureGet(notes, 256);
+      int k = 0;
+      for(int i=0; i<n && k<128; ++i)
+        if( notes[i].velocity ) {
+          (pass ? rnd : plain)[k].tick = notes[i].tick;
+          (pass ? rnd : plain)[k].note = notes[i].note;
+          ++k;
+        }
+      if( pass ) nr = k; else np = k;
+    }
+    gen_random_t r;
+    SEQ_GEN_RandomGet(track, &r);
+    EMU_LCD_LineGet(0, 1, line0);
+    EMU_LCD_LineGet(1, 1, line);
+    int lcd_ok = strcmp(line0, "G1T1 Pitch -100   0    0%   0% 1/16     ") == 0 &&
+      strlen(line) == 40 && strcmp(&line[33], "  New  ") == 0;
+    int same_time = np == nr && np > 12, moved = 0;
+    for(int i=0; i<np && i<nr; ++i) {
+      if( (rnd[i].tick - rnd[0].tick) != (plain[i].tick - plain[0].tick) )
+        same_time = 0;
+      moved += rnd[i].note != plain[i].note;
+    }
+    int ok = gen_random_amount(&r, GEN_R_PITCH) == -100 && lcd_ok && same_time && moved > np / 4;
+    printf("%s: Gen random view: pitch lane %d, %d/%d notes moved, timing kept %d, LCD \"%s\" \"%s\"\n",
+           ok ? "ok  " : "FAIL", gen_random_amount(&r, GEN_R_PITCH), moved, np, same_time, line0, line);
+    failed |= !ok;
+
+    // GP1 selects the steps lane, GP16 makes new values
+    int btn_ok = 1;
+    if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[0]) ) {
+      gen_random_t before = r;
+      click_button(seq_hwcfg_button.gp[0]);
+      run_ms(50);
+      EMU_LCD_LineGet(0, 1, line0);
+      click_button(seq_hwcfg_button.gp[15]);
+      run_ms(50);
+      SEQ_GEN_RandomGet(track, &r);
+      btn_ok = strncmp(line0, "G1T1 Steps  off   0 ", 20) == 0 &&
+        memcmp(r.lane[GEN_R_PITCH].value, before.lane[GEN_R_PITCH].value, GEN_LANE_STEPS) != 0 &&
+        gen_random_amount(&r, GEN_R_PITCH) == -100;
+      printf("%s: random buttons: GP1 -> steps lane, GP16 -> new values, LCD \"%s\"\n",
+             btn_ok ? "ok  " : "FAIL", line0);
+      failed |= !btn_ok;
+      click_button(seq_hwcfg_button.gp[5]); // pitch lane again
+    }
+
+    SEQ_GEN_CyclesSet(track, &cy_saved);
+  }
   click_button(seq_hwcfg_button.select); // back to the rhythm view
 
   // saved with the pattern: one override in slot 2, slot 1 muted
@@ -978,13 +1054,18 @@ static int selftest_gen(void)
     st[0] = SEQ_FILE_B_PatternRead(0, 1, 1, 0);                          // A2 -> group 2 (backup)
     st[1] = SEQ_FILE_B_PatternWrite(seq_file_session_name, 0, 1, 0, 0); // group 1 -> A2
     gen_cycles_t cy_before, cy_after;
+    gen_random_t rn_before, rn_after;
     SEQ_GEN_CyclesGet(track, &cy_before);
+    SEQ_GEN_RandomGet(track, &rn_before);
     memset(&seq_par_layer_value[track][0], 0, SEQ_GEN_STORAGE_SIZE);
     SEQ_CC_Set(track, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Normal);
     st[2] = SEQ_FILE_B_PatternRead(0, 1, 0, 0);                          // A2 -> group 1
     int mode_after = SEQ_CC_Get(track, SEQ_CC_MODE);
     int stored_after = SEQ_GEN_TrackGet(track, &after);
     int cy_stored = SEQ_GEN_CyclesGet(track, &cy_after);
+    int rn_stored = SEQ_GEN_RandomGet(track, &rn_after);
+    int rn_equal = rn_stored && memcmp(&rn_before, &rn_after, sizeof(gen_random_t)) == 0 &&
+      gen_random_amount(&rn_after, GEN_R_PITCH) == -100;
     int cy_equal = cy_stored && memcmp(&cy_before, &cy_after, sizeof(gen_cycles_t)) == 0 &&
       cy_after.count == 1 && gen_cycle_muted(&cy_after, 0);
     st[3] = SEQ_FILE_B_PatternWrite(seq_file_session_name, 0, 1, 1, 0); // original A2 back
@@ -992,10 +1073,10 @@ static int selftest_gen(void)
     SEQ_FILE_B_PatternRead(p1.bank, p1.pattern, 1, 0);
     MUTEX_SDCARD_GIVE;
     int ok = st[0] >= 0 && st[1] >= 0 && st[2] >= 0 && st[3] >= 0 && st[4] >= 0 &&
-      mode_after == SEQ_CORE_TRKMODE_Gen && stored_after && gen_track_equal(&before, &after) && cy_equal;
-    printf("%s: Gen track saved to A2 and loaded again: mode %d, parameters %s, cycles %s (status %d %d %d %d %d)\n",
+      mode_after == SEQ_CORE_TRKMODE_Gen && stored_after && gen_track_equal(&before, &after) && cy_equal && rn_equal;
+    printf("%s: Gen track saved to A2 and loaded again: mode %d, parameters %s, cycles %s, random %s (status %d %d %d %d %d)\n",
            ok ? "ok  " : "FAIL", mode_after, gen_track_equal(&before, &after) ? "equal" : "DIFFERENT",
-           cy_equal ? "equal" : "DIFFERENT",
+           cy_equal ? "equal" : "DIFFERENT", rn_equal ? "equal" : "DIFFERENT",
            (int)st[0], (int)st[1], (int)st[2], (int)st[3], (int)st[4]);
     if( !ok ) {
       printf("      before: steps %d pulses %d rotate %d div %d vel %d sus %d notes %d/%d scale %d tr %d add %llx del %llx\n",
