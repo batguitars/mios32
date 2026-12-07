@@ -32,6 +32,23 @@ extern "C" {
 
 #define GEN_SUSTAIN_MAX     100   /* 50 = one division, 100 = 16 divisions */
 
+#define GEN_MAX_PITCHES     8     /* notes in the pitch menu */
+#define GEN_DEFAULT_NOTE    60
+#define GEN_TRANSPOSE_MAX   24    /* transpose range in scale steps, +/- */
+
+/* Scales. The masks are our own choice where the T-1 doesn't publish them. */
+typedef enum {
+  GEN_SCALE_CHROMATIC = 0,
+  GEN_SCALE_MAJOR,
+  GEN_SCALE_MINOR,
+  GEN_SCALE_PENTATONIC,
+  GEN_SCALE_HIRAJOSHI,
+  GEN_SCALE_IWATO,
+  GEN_SCALE_TETRATONIC,
+  GEN_SCALE_USER,
+  GEN_SCALE_COUNT
+} gen_scale_t;
+
 /* Step divisions: 7 straight values, 5 triplet values, free. */
 typedef enum {
   GEN_DIV_1_1 = 0,
@@ -59,9 +76,17 @@ typedef struct {
   uint16_t free_div;   /* step length in ticks for GEN_DIV_FREE */
   uint8_t  velocity;   /* 1..127 */
   uint8_t  sustain;    /* 0..GEN_SUSTAIN_MAX */
-  uint8_t  note;       /* MIDI note, placeholder until the pitch menu exists */
   uint64_t add_mask;   /* manual pulses, bit n = pattern position n (not rotated) */
   uint64_t del_mask;   /* Euclidean pulses removed by hand, same positions */
+
+  /* pitch */
+  uint8_t  num_pitches;                /* 1..GEN_MAX_PITCHES */
+  uint8_t  pitches[GEN_MAX_PITCHES];   /* pitch menu: MIDI notes, ascending, unique */
+  uint8_t  scale;                      /* gen_scale_t */
+  uint8_t  root;                       /* 0..11, 0 = C */
+  uint16_t user_scale;                 /* 12 bit mask, bit 0 = root, always set */
+  int8_t   transpose;                  /* scale steps, +/-GEN_TRANSPOSE_MAX */
+  uint8_t  harmony_next;               /* round robin start of gen_harmony() */
 } gen_track_t;
 
 /* Playback state of one track. Not persistent. */
@@ -104,6 +129,40 @@ void     gen_toggle_step(gen_track_t *t, uint8_t step);
 /* Removes all manual edits (added and removed pulses). */
 void     gen_clear_manual(gen_track_t *t);
 
+/* ---- pitch ---- */
+
+/* Short name of a scale (max. 5 characters), "?" if out of range. */
+const char *gen_scale_name(uint8_t scale);
+
+/* 12 bit mask of the track's scale, rotated to its root (bit n = pitch
+ * class n, C = 0). */
+uint16_t gen_scale_mask(const gen_track_t *t);
+
+/* Moves a note down to the nearest note of the scale (or keeps it). */
+uint8_t  gen_quantize(const gen_track_t *t, uint8_t note);
+
+/* Moves a note by 'steps' scale steps (after quantizing it). Returns -1 if
+ * the result is outside 0..127. */
+int      gen_scale_shift(const gen_track_t *t, uint8_t note, int steps);
+
+/* Notes played on a pulse: the pitch menu, quantized and transposed.
+ * Notes that end up outside 0..127, or equal to an earlier one, are
+ * dropped. Returns the number of notes (0..GEN_MAX_PITCHES). */
+int      gen_pitch_notes(const gen_track_t *t, uint8_t notes[GEN_MAX_PITCHES]);
+
+/* 1 if the note is in the pitch menu. */
+int      gen_pitch_in_menu(const gen_track_t *t, uint8_t note);
+
+/* Adds the note to the pitch menu, or removes it. The last note can't be
+ * removed and a full menu takes no more notes: returns 0 then, else 1. */
+int      gen_pitch_toggle(gen_track_t *t, uint8_t note);
+
+/* Harmony: moves one tone of the pitch menu one scale step up (dir > 0) or
+ * down (dir < 0), to a scale note not in the menu yet. It takes the tone
+ * with the smallest move, ties in round robin order, so turning back moves
+ * another tone (no undo). Returns 0 if no tone can move, else 1. */
+int      gen_harmony(gen_track_t *t, int dir);
+
 /* ---- playback ---- */
 void     gen_state_reset(gen_state_t *s);
 
@@ -113,16 +172,17 @@ int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
                   gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    1
-#define GEN_PACKED_SIZE     27
+#define GEN_PACK_VERSION    2
+#define GEN_PACKED_SIZE_V1  27
+#define GEN_PACKED_SIZE     42    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */
 size_t   gen_track_pack(const gen_track_t *t, uint8_t *buf, size_t size);
 
-/* Reads a block written by gen_track_pack(). Returns 0 on success, -1 for an
- * unknown version or a short buffer (t is then set to defaults). Values out
- * of range are clamped. */
+/* Reads a block written by gen_track_pack() of this or an earlier version.
+ * Returns 0 on success, -1 for an unknown version or a short buffer (t is
+ * then set to defaults). Values out of range are clamped. */
 int      gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size);
 
 #ifdef __cplusplus

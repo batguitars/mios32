@@ -1,12 +1,15 @@
 /*
  * libgen - rhythm engine (steps, Euclidean pulses, manual pulses, rotate,
- * division, sustain) and storage.
+ * division, sustain), pitch (pitch menu, scales, transpose, harmony) and
+ * storage.
  *
  * Copyright (c) 2026 batguitars
  * SPDX-License-Identifier: MIT
  */
 
 #include "gen.h"
+
+#include <string.h>
 
 static const uint16_t division_ticks[GEN_DIV_FREE] = {
   4 * GEN_PPQN,       /* 1/1  */
@@ -23,9 +26,46 @@ static const uint16_t division_ticks[GEN_DIV_FREE] = {
   GEN_PPQN / 12,      /* 1/48 */
 };
 
+/* bit n = semitone n above the root */
+static const uint16_t scale_masks[GEN_SCALE_USER] = {
+  0x0fff,                                                       /* chromatic  */
+  (1<<0)|(1<<2)|(1<<4)|(1<<5)|(1<<7)|(1<<9)|(1<<11),            /* major      */
+  (1<<0)|(1<<2)|(1<<3)|(1<<5)|(1<<7)|(1<<8)|(1<<10),            /* minor      */
+  (1<<0)|(1<<2)|(1<<4)|(1<<7)|(1<<9),                           /* pentatonic */
+  (1<<0)|(1<<2)|(1<<3)|(1<<7)|(1<<8),                           /* hirajoshi  */
+  (1<<0)|(1<<1)|(1<<5)|(1<<6)|(1<<10),                          /* iwato      */
+  (1<<0)|(1<<2)|(1<<7)|(1<<9),                                  /* tetratonic */
+};
+
+static const char scale_names[GEN_SCALE_COUNT][6] = {
+  "Chrom", "Major", "Minor", "Penta", "Hiraj", "Iwato", "Tetra", "User",
+};
+
 static uint8_t clamp_u8(int v, int lo, int hi)
 {
   return (uint8_t)(v < lo ? lo : (v > hi ? hi : v));
+}
+
+/* sorts the pitch menu ascending and removes duplicates */
+static void pitches_normalize(gen_track_t *t)
+{
+  uint8_t n = t->num_pitches, i, j, out = 0;
+
+  for(i = 1; i < n; ++i) {
+    uint8_t v = t->pitches[i];
+    j = i;
+    while( j > 0 && t->pitches[j-1] > v ) {
+      t->pitches[j] = t->pitches[j-1];
+      --j;
+    }
+    t->pitches[j] = v;
+  }
+  for(i = 0; i < n; ++i)
+    if( out == 0 || t->pitches[i] != t->pitches[out-1] )
+      t->pitches[out++] = t->pitches[i];
+  for(i = out; i < GEN_MAX_PITCHES; ++i)
+    t->pitches[i] = 0;
+  t->num_pitches = out;
 }
 
 void gen_track_init(gen_track_t *t)
@@ -37,9 +77,17 @@ void gen_track_init(gen_track_t *t)
   t->free_div = GEN_PPQN / 4;
   t->velocity = 100;
   t->sustain = GEN_SUSTAIN_MAX / 2;
-  t->note = 60;
   t->add_mask = 0;
   t->del_mask = 0;
+  t->num_pitches = 1;
+  for(int i = 0; i < GEN_MAX_PITCHES; ++i)
+    t->pitches[i] = 0;
+  t->pitches[0] = GEN_DEFAULT_NOTE;
+  t->scale = GEN_SCALE_CHROMATIC;
+  t->root = 0;
+  t->user_scale = 0x0fff;
+  t->transpose = 0;
+  t->harmony_next = 0;
 }
 
 void gen_track_sanitize(gen_track_t *t)
@@ -55,7 +103,22 @@ void gen_track_sanitize(gen_track_t *t)
     t->free_div = GEN_FREE_DIV_MAX;
   t->velocity = clamp_u8(t->velocity, 1, 127);
   t->sustain = clamp_u8(t->sustain, 0, GEN_SUSTAIN_MAX);
-  t->note = clamp_u8(t->note, 0, 127);
+  if( t->num_pitches < 1 || t->num_pitches > GEN_MAX_PITCHES ) {
+    t->num_pitches = 1;
+    t->pitches[0] = GEN_DEFAULT_NOTE;
+  }
+  for(int i = 0; i < t->num_pitches; ++i)
+    t->pitches[i] = clamp_u8(t->pitches[i], 0, 127);
+  pitches_normalize(t);
+  if( t->scale >= GEN_SCALE_COUNT )
+    t->scale = GEN_SCALE_CHROMATIC;
+  t->root = (uint8_t)(t->root % 12);
+  t->user_scale = (uint16_t)((t->user_scale & 0x0fff) | 1);
+  if( t->transpose > GEN_TRANSPOSE_MAX )
+    t->transpose = GEN_TRANSPOSE_MAX;
+  else if( t->transpose < -GEN_TRANSPOSE_MAX )
+    t->transpose = -GEN_TRANSPOSE_MAX;
+  t->harmony_next = (uint8_t)(t->harmony_next % t->num_pitches);
 }
 
 int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
@@ -67,9 +130,15 @@ int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
     a->free_div == b->free_div &&
     a->velocity == b->velocity &&
     a->sustain == b->sustain &&
-    a->note == b->note &&
     a->add_mask == b->add_mask &&
-    a->del_mask == b->del_mask;
+    a->del_mask == b->del_mask &&
+    a->num_pitches == b->num_pitches &&
+    memcmp(a->pitches, b->pitches, sizeof(a->pitches)) == 0 &&
+    a->scale == b->scale &&
+    a->root == b->root &&
+    a->user_scale == b->user_scale &&
+    a->transpose == b->transpose &&
+    a->harmony_next == b->harmony_next;
 }
 
 uint16_t gen_division_ticks(const gen_track_t *t)
@@ -164,6 +233,153 @@ void gen_clear_manual(gen_track_t *t)
   t->del_mask = 0;
 }
 
+/* ---- pitch ---- */
+
+const char *gen_scale_name(uint8_t scale)
+{
+  return scale < GEN_SCALE_COUNT ? scale_names[scale] : "?";
+}
+
+uint16_t gen_scale_mask(const gen_track_t *t)
+{
+  uint32_t m;
+  unsigned root = t->root % 12u;
+
+  if( t->scale == GEN_SCALE_USER )
+    m = (t->user_scale & 0x0fffu) | 1u;
+  else if( t->scale < GEN_SCALE_USER )
+    m = scale_masks[t->scale];
+  else
+    m = 0x0fff;
+
+  m = (m << root) | (m >> (12u - root));
+  return (uint16_t)(m & 0x0fffu);
+}
+
+static int in_scale(uint16_t mask, int note)
+{
+  return (mask >> (note % 12)) & 1;
+}
+
+uint8_t gen_quantize(const gen_track_t *t, uint8_t note)
+{
+  uint16_t mask = gen_scale_mask(t);
+  int n = note;
+
+  while( n > 0 && !in_scale(mask, n) )
+    --n;
+  if( !in_scale(mask, n) ) { /* below the lowest scale note: go up */
+    n = note;
+    while( n < 127 && !in_scale(mask, n) )
+      ++n;
+  }
+  return (uint8_t)n;
+}
+
+int gen_scale_shift(const gen_track_t *t, uint8_t note, int steps)
+{
+  uint16_t mask = gen_scale_mask(t);
+  int n = gen_quantize(t, note);
+  int dir = steps < 0 ? -1 : 1;
+
+  while( steps != 0 ) {
+    do {
+      n += dir;
+      if( n < 0 || n > 127 )
+        return -1;
+    } while( !in_scale(mask, n) );
+    steps -= dir;
+  }
+  return n;
+}
+
+int gen_pitch_notes(const gen_track_t *t, uint8_t notes[GEN_MAX_PITCHES])
+{
+  int i, j, count = 0;
+  int n = t->num_pitches > GEN_MAX_PITCHES ? GEN_MAX_PITCHES : t->num_pitches;
+
+  for(i = 0; i < n; ++i) {
+    int note = gen_scale_shift(t, t->pitches[i], t->transpose);
+    int dup = 0;
+    if( note < 0 )
+      continue;
+    for(j = 0; j < count; ++j)
+      dup |= notes[j] == note;
+    if( !dup )
+      notes[count++] = (uint8_t)note;
+  }
+  return count;
+}
+
+int gen_pitch_in_menu(const gen_track_t *t, uint8_t note)
+{
+  int i;
+  for(i = 0; i < t->num_pitches && i < GEN_MAX_PITCHES; ++i)
+    if( t->pitches[i] == note )
+      return 1;
+  return 0;
+}
+
+int gen_pitch_toggle(gen_track_t *t, uint8_t note)
+{
+  int i;
+
+  if( note > 127 )
+    return 0;
+
+  for(i = 0; i < t->num_pitches; ++i)
+    if( t->pitches[i] == note ) {
+      if( t->num_pitches <= 1 )
+        return 0;
+      for(; i < t->num_pitches - 1; ++i)
+        t->pitches[i] = t->pitches[i+1];
+      t->pitches[i] = 0;
+      --t->num_pitches;
+      t->harmony_next = (uint8_t)(t->harmony_next % t->num_pitches);
+      return 1;
+    }
+
+  if( t->num_pitches >= GEN_MAX_PITCHES )
+    return 0;
+  t->pitches[t->num_pitches++] = note;
+  pitches_normalize(t);
+  return 1;
+}
+
+int gen_harmony(gen_track_t *t, int dir)
+{
+  int n = t->num_pitches, k, best = -1, best_note = 0, best_dist = 0;
+
+  if( dir == 0 || n < 1 || n > GEN_MAX_PITCHES )
+    return 0;
+  dir = dir > 0 ? 1 : -1;
+
+  /* round robin order starting at harmony_next: the first tone with the
+   * smallest move wins */
+  for(k = 0; k < n; ++k) {
+    int i = (t->harmony_next + k) % n;
+    int target = t->pitches[i], dist;
+    do {
+      target = gen_scale_shift(t, (uint8_t)target, dir);
+    } while( target >= 0 && gen_pitch_in_menu(t, (uint8_t)target) );
+    if( target < 0 )
+      continue;
+    dist = target > t->pitches[i] ? target - t->pitches[i] : t->pitches[i] - target;
+    if( best < 0 || dist < best_dist ) {
+      best = i;
+      best_note = target;
+      best_dist = dist;
+    }
+  }
+  if( best < 0 )
+    return 0;
+
+  t->pitches[best] = (uint8_t)best_note;
+  t->harmony_next = (uint8_t)((best + 1) % n);
+  pitches_normalize(t);
+  return 1;
+}
+
 void gen_state_reset(gen_state_t *s)
 {
   s->pos = -1;
@@ -194,11 +410,20 @@ int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
   if( max_events < 1 || !gen_is_pulse(t, (uint8_t)next) )
     return 0;
 
-  events[0].note = t->note;
-  events[0].velocity = t->velocity;
-  events[0].length = gen_gate_length(t);
-  events[0].offset = 0;
-  return 1;
+  {
+    uint8_t notes[GEN_MAX_PITCHES];
+    uint16_t length = gen_gate_length(t);
+    int i, count = gen_pitch_notes(t, notes);
+    if( count > max_events )
+      count = max_events;
+    for(i = 0; i < count; ++i) {
+      events[i].note = notes[i];
+      events[i].velocity = t->velocity;
+      events[i].length = length;
+      events[i].offset = 0;
+    }
+    return count;
+  }
 }
 
 /* ---- storage ---- */
@@ -233,19 +458,33 @@ size_t gen_track_pack(const gen_track_t *t, uint8_t *buf, size_t size)
   buf[6] = (uint8_t)(t->free_div >> 8);
   buf[7] = t->velocity;
   buf[8] = t->sustain;
-  buf[9] = t->note;
+  buf[9] = t->pitches[0]; /* version 1: the note */
   buf[10] = 0; /* reserved */
   put_u64(&buf[11], t->add_mask);
   put_u64(&buf[19], t->del_mask);
+  /* version 2 */
+  buf[27] = t->num_pitches;
+  for(int i = 0; i < GEN_MAX_PITCHES; ++i)
+    buf[28 + i] = t->pitches[i];
+  buf[36] = t->scale;
+  buf[37] = t->root;
+  buf[38] = (uint8_t)(t->user_scale & 0xff);
+  buf[39] = (uint8_t)(t->user_scale >> 8);
+  buf[40] = (uint8_t)t->transpose;
+  buf[41] = t->harmony_next;
   return GEN_PACKED_SIZE;
 }
 
 int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
 {
-  if( size < GEN_PACKED_SIZE || buf[0] != GEN_PACK_VERSION ) {
+  if( size < 1 || buf[0] < 1 || buf[0] > GEN_PACK_VERSION ||
+      (buf[0] == 1 && size < GEN_PACKED_SIZE_V1) ||
+      (buf[0] == 2 && size < GEN_PACKED_SIZE) ) {
     gen_track_init(t);
     return -1;
   }
+
+  gen_track_init(t); /* defaults for fields of later versions */
 
   t->steps = buf[1];
   t->pulses = buf[2];
@@ -254,9 +493,19 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
   t->free_div = (uint16_t)(buf[5] | (buf[6] << 8));
   t->velocity = buf[7];
   t->sustain = buf[8];
-  t->note = buf[9];
+  t->pitches[0] = buf[9];
   t->add_mask = get_u64(&buf[11]);
   t->del_mask = get_u64(&buf[19]);
+  if( buf[0] >= 2 ) {
+    t->num_pitches = buf[27];
+    for(int i = 0; i < GEN_MAX_PITCHES; ++i)
+      t->pitches[i] = buf[28 + i];
+    t->scale = buf[36];
+    t->root = buf[37];
+    t->user_scale = (uint16_t)(buf[38] | (buf[39] << 8));
+    t->transpose = (int8_t)buf[40];
+    t->harmony_next = buf[41];
+  }
   gen_track_sanitize(t);
   return 0;
 }

@@ -560,6 +560,72 @@ static int selftest_gen(void)
          play_ok ? "ok  " : "FAIL", ons, (int)SEQ_BPM_Get(), timing_bad, len_bad, other);
   failed |= !play_ok;
 
+  // pitch view (SELECT): scale Major (GP2 +1), E-3 and G-3 added with GP
+  // buttons 5 and 8, then transpose +1 scale step: D minor chords (62 65 69)
+  click_button(seq_hwcfg_button.select);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(2, 1);
+  run_ms(100);
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[4]) ) {
+    click_button(seq_hwcfg_button.gp[4]);
+    click_button(seq_hwcfg_button.gp[7]);
+  } else {
+    gen_track_t g;
+    SEQ_GEN_TrackGet(track, &g);
+    gen_pitch_toggle(&g, 64);
+    gen_pitch_toggle(&g, 67);
+    SEQ_GEN_TrackSet(track, &g);
+  }
+  EMU_INPUT_EncoderAdd(4, 1);
+  run_ms(200);
+  SEQ_GEN_TrackGet(track, &gt);
+  char line0[41];
+  EMU_LCD_LineGet(0, 1, line0);
+  EMU_LCD_LineGet(1, 1, line);
+  int pitch_ok = gt.scale == GEN_SCALE_MAJOR && gt.num_pitches == 3 && gt.pitches[0] == 60 &&
+    gt.pitches[1] == 64 && gt.pitches[2] == 67 && gt.transpose == 1;
+  int pitch_lcd_ok = strstr(line0, "Major") != NULL && strstr(line0, "+1") != NULL &&
+    strncmp(line, "*  -  .  -  *  .  -  *  -  .  -  .", 34) == 0 && strstr(line, " 3n") != NULL;
+  printf("%s: Gen pitch view: scale %s, menu %d notes, transpose %+d, LCD \"%s\" \"%s\"\n",
+         (pitch_ok && pitch_lcd_ok) ? "ok  " : "FAIL", gen_scale_name(gt.scale), gt.num_pitches, gt.transpose,
+         line0, line);
+  failed |= !(pitch_ok && pitch_lcd_ok);
+
+  EMU_MIDI_TxCaptureStart(USB0);
+  EMU_MIDI_TerminalInput("play");
+  run_ms(1000);
+  EMU_MIDI_TerminalInput("stop");
+  run_ms(200);
+  n = EMU_MIDI_TxCaptureGet(notes, 256);
+  {
+    // notes per pulse: 62, 65, 69 at the same tick
+    int chords = 0, bad = 0;
+    for(int i=0; i<n; ++i) {
+      if( !notes[i].velocity )
+        continue;
+      int k = 0;
+      u8 got[8];
+      u32 tick = notes[i].tick;
+      while( i < n && k < 8 ) {
+        if( notes[i].velocity ) {
+          if( notes[i].tick != tick )
+            break;
+          got[k++] = notes[i].note;
+        }
+        ++i;
+      }
+      --i;
+      if( k == 3 && got[0] == 62 && got[1] == 65 && got[2] == 69 )
+        ++chords;
+      else
+        ++bad;
+    }
+    int chord_ok = chords >= 3 && !bad;
+    printf("%s: played %d chords D-3 F-3 A-3, %d wrong\n", chord_ok ? "ok  " : "FAIL", chords, bad);
+    failed |= !chord_ok;
+  }
+  click_button(seq_hwcfg_button.select); // back to the rhythm view
+
   // save and load: pattern A2 of bank 1 with the Gen track. The original A2
   // is kept in group 2 meanwhile and written back afterwards
   if( SEQ_FILE_B_NumPatterns(0) > 1 ) {
@@ -585,11 +651,11 @@ static int selftest_gen(void)
            ok ? "ok  " : "FAIL", mode_after, gen_track_equal(&before, &after) ? "equal" : "DIFFERENT",
            (int)st[0], (int)st[1], (int)st[2], (int)st[3], (int)st[4]);
     if( !ok ) {
-      printf("      before: steps %d pulses %d rotate %d div %d vel %d sus %d note %d add %llx del %llx\n",
-             before.steps, before.pulses, before.rotate, before.division, before.velocity, before.sustain, before.note,
+      printf("      before: steps %d pulses %d rotate %d div %d vel %d sus %d notes %d/%d scale %d tr %d add %llx del %llx\n",
+             before.steps, before.pulses, before.rotate, before.division, before.velocity, before.sustain, before.num_pitches, before.pitches[0], before.scale, before.transpose,
              (unsigned long long)before.add_mask, (unsigned long long)before.del_mask);
-      printf("      after:  steps %d pulses %d rotate %d div %d vel %d sus %d note %d add %llx del %llx\n",
-             after.steps, after.pulses, after.rotate, after.division, after.velocity, after.sustain, after.note,
+      printf("      after:  steps %d pulses %d rotate %d div %d vel %d sus %d notes %d/%d scale %d tr %d add %llx del %llx\n",
+             after.steps, after.pulses, after.rotate, after.division, after.velocity, after.sustain, after.num_pitches, after.pitches[0], after.scale, after.transpose,
              (unsigned long long)after.add_mask, (unsigned long long)after.del_mask);
     }
     failed |= !ok;
