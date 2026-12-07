@@ -42,6 +42,16 @@
  *   outside of cycle edit, changes apply to all cycles relatively. Manual
  *   pulses and the user scale are the same in all cycles.
  *
+ * CC tracks (type "Gen CC", GP6 again in the Track Mode page): the page
+ *   shows the CC view only. GP encoders 2-15 are the 14 knobs, GP16 selects
+ *   what they edit: Value (sent at once), CC number, random amount, phase,
+ *   slew, or rate and evolution of the lanes (GP2/GP3). GP buttons 2-15
+ *   toggle the preset flag of a knob (sent when the track starts), GP16
+ *   sends the presets now. LEDs: preset knobs.
+ *
+ * FX tracks: the notes held on the track's bus (Track Mode page: Bus,
+ *   Hold, Sort) replace the pitch menu; the pitch view shows them.
+ *
  * Random: GP encoders 2-7 edit the lane (target), its amount (-100..100,
  *   the sign selects the behaviour, e.g. mono/poly), phase and slew, and
  *   the evolution and rate of all lanes of the track. GP buttons 1-14
@@ -163,6 +173,17 @@
 #define ITEM_R_EVOLUTION   5
 #define ITEM_R_RATE        6
 
+// CC view: item 0 = track, 1..14 = knobs, 15 = mode
+#define NUM_CC_ITEMS       16
+#define ITEM_CC_MODE       15
+#define CC_VALUE           0
+#define CC_NUMBER          1
+#define CC_AMOUNT          2
+#define CC_PHASE           3
+#define CC_SLEW            4
+#define CC_RATE            5
+#define NUM_CC_MODES       6
+
 #define ACTION_EDIT        0
 #define ACTION_MUTE        1
 #define ACTION_CLEAR       2
@@ -199,6 +220,9 @@ static s8 copy_source = -1;      // ACTION_COPY: source slot chosen
 static u8 random_target = GEN_R_PITCH; // lane shown in the random view
 static u8 step_mode = STEP_PULSE; // what the GP buttons do in the rhythm view
 static s8 edit_step = -1;        // step edited (locks), -1: none
+static u8 cc_mode = CC_VALUE;    // what the knobs edit in the CC view
+
+static const char cc_mode_names[NUM_CC_MODES][6] = { "Value", " CC# ", "Rand.", "Phase", "Slew ", "Rate " };
 
 static const char step_mode_names[NUM_STEP_MODES][6] = { "Pulse", " Lock", "Retr.", "Clear" };
 
@@ -213,8 +237,23 @@ static u8 IsGenTrack(u8 track)
   return SEQ_CC_Get(track, SEQ_CC_MODE) == SEQ_CORE_TRKMODE_Gen;
 }
 
+static u8 GenKind(u8 track)
+{
+  gen_track_t gt;
+  SEQ_GEN_TrackGet(track, &gt);
+  return gt.kind;
+}
+
+// the visible track is a Gen CC track: the page shows the CC view
+static u8 CcView(void)
+{
+  u8 visible_track = SEQ_UI_VisibleTrackGet();
+  return IsGenTrack(visible_track) && GenKind(visible_track) == GEN_KIND_CC;
+}
+
 static u8 NumItems(void)
 {
+  if( CcView() ) return NUM_CC_ITEMS;
   if( view == VIEW_PITCH ) return NUM_PITCH_ITEMS;
   if( view == VIEW_VOICE ) return NUM_VOICE_ITEMS;
   if( view == VIEW_REPEAT ) return NUM_REPEAT_ITEMS;
@@ -500,6 +539,19 @@ static s32 LED_Handler(u16 *gp_leds)
     return 0;
   }
 
+  if( CcView() ) {
+    // preset knobs
+    gen_cc_t c;
+    SEQ_GEN_CcGet(visible_track, &c);
+    u16 leds = 0;
+    int k;
+    for(k=0; k<GEN_CC_KNOBS; ++k)
+      if( c.knob[k].flags & GEN_CC_PRESET )
+	leds |= 1 << (k + 1);
+    *gp_leds = leds;
+    return 0;
+  }
+
   gen_track_t gt;
   ShownTrackGet(visible_track, &gt);
 
@@ -576,6 +628,138 @@ static s32 LED_Handler(u16 *gp_leds)
 
 
 /////////////////////////////////////////////////////////////////////////////
+// CC view
+/////////////////////////////////////////////////////////////////////////////
+static u8 Flash(u8 item);
+static void PrintGxTyItem(void);
+
+static s32 CcEncoder(s32 incrementer)
+{
+  if( ui_selected_item == ITEM_CC_MODE ) {
+    cc_mode = IncValue(cc_mode, 0, NUM_CC_MODES - 1, incrementer, 0);
+    return 1;
+  }
+  u8 knob = ui_selected_item - 1;
+  if( knob >= GEN_CC_KNOBS )
+    return 0;
+
+  // all selected Gen CC tracks
+  u8 changed = 0;
+  u8 track;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) || GenKind(track) != GEN_KIND_CC )
+      continue;
+    gen_cc_t c;
+    SEQ_GEN_CcGet(track, &c);
+    gen_cc_knob_t *n = &c.knob[knob];
+    switch( cc_mode ) {
+    case CC_VALUE:  n->value = IncValue(n->value, 0, 127, incrementer, 0); break;
+    case CC_NUMBER: n->cc = IncValue(n->cc, 0, 127, incrementer, 0); break;
+    case CC_AMOUNT:
+      n->lane.amount = (u8)(s8)IncValue((s8)n->lane.amount, -GEN_RANDOM_AMOUNT_MAX, GEN_RANDOM_AMOUNT_MAX, incrementer, 0);
+      break;
+    case CC_PHASE:  n->lane.phase = IncValue(n->lane.phase, 0, GEN_LANE_STEPS - 1, incrementer, 1); break;
+    case CC_SLEW:   n->lane.slew = IncValue(n->lane.slew, 0, 100, incrementer, 0); break;
+    default: // CC_RATE: knob 1 = rate, knob 2 = evolution
+      if( knob == 0 )
+	c.rate = IncValue(c.rate, 0, GEN_DIV_FREE - 1, incrementer, 0);
+      else if( knob == 1 )
+	c.evolution = IncValue(c.evolution, 0, 100, incrementer, 0);
+      else
+	continue;
+    }
+    SEQ_GEN_CcSet(track, &c);
+    if( cc_mode == CC_VALUE || cc_mode == CC_NUMBER )
+      SEQ_GEN_CcTouch(track, knob); // live
+    changed = 1;
+  }
+  return changed;
+}
+
+static s32 CcButton(u8 button)
+{
+  u8 track;
+  if( button == 15 ) { // GP16: send the presets now
+    for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track)
+      if( SEQ_UI_IsSelectedTrack(track) && IsGenTrack(track) && GenKind(track) == GEN_KIND_CC )
+	SEQ_GEN_CcSendPresets(track);
+    SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "CC presets", "sent");
+    return 1;
+  }
+  if( button < 1 || button > GEN_CC_KNOBS )
+    return 0;
+  u8 knob = button - 1;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) || GenKind(track) != GEN_KIND_CC )
+      continue;
+    gen_cc_t c;
+    SEQ_GEN_CcGet(track, &c);
+    c.knob[knob].flags ^= GEN_CC_PRESET;
+    SEQ_GEN_CcSet(track, &c);
+  }
+  return 1;
+}
+
+static void LCD_Cc(u8 visible_track)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk.  #70  #71  #72  #73  #74  #75  #76  #77  #78  #79  #80  #81  #82  #83 Mode
+  // G1T1   64  *64  100    0   64   64   64   64   64   64   64   64   64   64 Value
+  int k;
+  gen_cc_t c;
+  SEQ_GEN_CcGet(visible_track, &c);
+
+  SEQ_LCD_CursorSet(0, 0);
+  if( cc_mode == CC_RATE ) {
+    SEQ_LCD_PrintString("Trk. Rate Evo.");
+    SEQ_LCD_PrintSpaces(61);
+  } else {
+    SEQ_LCD_PrintString("Trk. ");
+    for(k=0; k<GEN_CC_KNOBS; ++k)
+      SEQ_LCD_PrintFormattedString(" #%-3d", c.knob[k].cc);
+  }
+  SEQ_LCD_PrintString("Mode ");
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+  for(k=0; k<GEN_CC_KNOBS; ++k) {
+    const gen_cc_knob_t *n = &c.knob[k];
+    if( Flash(k + 1) ) {
+      SEQ_LCD_PrintSpaces(5);
+      continue;
+    }
+    char p = (n->flags & GEN_CC_PRESET) ? '*' : ' ';
+    switch( cc_mode ) {
+    case CC_VALUE:  SEQ_LCD_PrintFormattedString(" %c%3d", p, n->value); break;
+    case CC_NUMBER: SEQ_LCD_PrintFormattedString(" %c%3d", p, n->cc); break;
+    case CC_AMOUNT:
+      if( (s8)n->lane.amount == 0 )
+	SEQ_LCD_PrintString("  off");
+      else
+	SEQ_LCD_PrintFormattedString(" %+4d", (s8)n->lane.amount);
+      break;
+    case CC_PHASE:  SEQ_LCD_PrintFormattedString("  %3d", n->lane.phase); break;
+    case CC_SLEW:   SEQ_LCD_PrintFormattedString(" %3d%%", n->lane.slew); break;
+    default:
+      if( k == 0 )
+	SEQ_LCD_PrintFormattedString(" %s", division_names[c.rate < GEN_DIV_COUNT ? c.rate : 0]);
+      else if( k == 1 )
+	SEQ_LCD_PrintFormattedString(" %3d%%", c.evolution);
+      else
+	SEQ_LCD_PrintSpaces(5);
+    }
+  }
+  if( Flash(ITEM_CC_MODE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintString(cc_mode_names[cc_mode]);
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
 // Local encoder callback function
 // Should return:
 //   1 if value has been changed
@@ -592,6 +776,9 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
 
   if( ui_selected_item == ITEM_GXTY )
     return SEQ_UI_GxTyInc(incrementer);
+
+  if( CcView() )
+    return CcEncoder(incrementer);
 
   // UI settings of the pitch view
   if( view == VIEW_PITCH && ui_selected_item == ITEM_P_OCTAVE ) {
@@ -784,6 +971,8 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     if( !IsGenTrack(visible_track) )
       return 0;
 
+    if( CcView() )
+      return CcButton((u8)button);
     if( view == VIEW_PITCH )
       return KeyboardButton(visible_track, (u8)button);
     if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE )
@@ -861,6 +1050,10 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
   switch( button ) {
     case SEQ_UI_BUTTON_Select:
+      if( CcView() ) { // CC view: SELECT switches the knob mode
+	cc_mode = (cc_mode + 1) % NUM_CC_MODES;
+	return 1;
+      }
       view = (view + 1) % NUM_VIEWS;
       if( ui_selected_item >= NumItems() )
 	ui_selected_item = 0;
@@ -1534,6 +1727,11 @@ static s32 LCD_Handler(u8 high_prio)
     return 0;
   }
 
+  if( CcView() ) {
+    LCD_Cc(visible_track);
+    return 0;
+  }
+
   if( view == VIEW_PITCH )
     LCD_Pitch(&gt);
   else if( view == VIEW_VOICE )
@@ -1550,6 +1748,27 @@ static s32 LCD_Handler(u8 high_prio)
     LCD_Random(visible_track);
   else
     LCD_Rhythm(visible_track, &gt);
+
+  // FX track: the held notes instead of the keyboard
+  if( view == VIEW_PITCH && gt.kind == GEN_KIND_FX ) {
+    // as played: sorted, without duplicates
+    u8 notes[GEN_MAX_PITCHES];
+    gen_track_t fx;
+    int n = SEQ_GEN_FxNotesGet(visible_track, notes, GEN_MAX_PITCHES);
+    n = gen_fx_menu(&gt, notes, n, &fx);
+    for(int j=0; j<n; ++j)
+      notes[j] = fx.pitches[j];
+    int i;
+    SEQ_LCD_CursorSet(40, 1);
+    SEQ_LCD_PrintFormattedString("FX Bus%d:", SEQ_CC_Get(visible_track, SEQ_CC_BUSASG) + 1);
+    for(i=0; i<GEN_MAX_PITCHES; ++i) {
+      SEQ_LCD_PrintChar(' ');
+      if( i < n )
+	SEQ_LCD_PrintNote(notes[i]);
+      else
+	SEQ_LCD_PrintString(i == 0 ? "---" : "   ");
+    }
+  }
 
   // cycle or step edit: the edited slot or step instead of "Trk."
   if( edit_step >= 0 ) {

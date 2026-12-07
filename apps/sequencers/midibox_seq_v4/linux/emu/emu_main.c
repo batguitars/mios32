@@ -44,6 +44,7 @@
 #include "seq_midi_port.h"
 #include "seq_song.h"
 #include "seq_gen.h"
+#include "seq_midi_in.h"
 #include "seq_par.h"
 #include "seq_ui_pages.h"
 #include <pthread.h>
@@ -1169,6 +1170,138 @@ static int selftest_gen(void)
              (unsigned long long)after.add_mask, (unsigned long long)after.del_mask);
     }
     failed |= !ok;
+  }
+
+  // CC and FX tracks: a fresh Gen track, GP6 in the Track Mode page again
+  // switches the type
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[5]) ) {
+    SEQ_CC_Set(track, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Gen);
+    SEQ_CC_Set(track, SEQ_CC_MIDI_PORT, USB0);
+    SEQ_CC_Set(track, SEQ_CC_MIDI_CHANNEL, 15);
+    seq_core_trk_muted = 0xffff & ~(1 << track);
+    memset(&seq_par_layer_value[track][0], 0, SEQ_GEN_STORAGE_SIZE);
+    gen_track_t g;
+    gen_track_init(&g);
+    g.pulses = 4;
+    SEQ_GEN_TrackSet(track, &g);
+
+    SEQ_UI_PageSet(SEQ_UI_PAGE_TRKMODE);
+    run_ms(100);
+    click_button(seq_hwcfg_button.gp[5]);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 0, line);
+    SEQ_GEN_TrackGet(track, &g);
+    int kind_ok = g.kind == GEN_KIND_CC && strstr(line, ">Gen CC<") != NULL;
+    printf("%s: Track Mode page, GP6 again -> Gen CC, LCD \"%s\"\n", kind_ok ? "ok  " : "FAIL", line);
+    failed |= !kind_ok;
+
+    // CC view: GP2 +10 sends CC70 = 74 at once, GP3 button = preset on
+    // knob 2 (CC71 = 64), GP16 +2 = random amount, GP4 +100 on knob 3 (CC72)
+    SEQ_UI_PageSet(SEQ_UI_PAGE_GEN);
+    run_ms(100);
+    EMU_MIDI_TxCaptureStartCC(USB0);
+    EMU_INPUT_EncoderAdd(2, 10);
+    run_ms(100);
+    n = EMU_MIDI_TxCaptureGet(notes, 256);
+    int live_ok = n >= 1 && notes[n-1].is_cc && notes[n-1].note == 70 && notes[n-1].velocity == 74 &&
+      notes[n-1].chn == 15;
+    EMU_LCD_LineGet(0, 0, line0);
+    EMU_LCD_LineGet(0, 1, line);
+    int cclcd_ok = strncmp(line0, "Trk.  #70  #71  #72", 19) == 0 && strncmp(line, "G1T1    74   64", 15) == 0;
+    printf("%s: Gen CC view: knob 1 -> CC70 %d sent at once (%d events), LCD \"%s\" \"%s\"\n",
+           (live_ok && cclcd_ok) ? "ok  " : "FAIL", n ? notes[n-1].velocity : -1, n, line0, line);
+    failed |= !(live_ok && cclcd_ok);
+
+    click_button(seq_hwcfg_button.gp[2]);
+    run_ms(50);
+    EMU_INPUT_EncoderAdd(16, 2);
+    run_ms(50);
+    EMU_INPUT_EncoderAdd(4, 100);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 1, line);
+    EMU_MIDI_TxCaptureStartCC(USB0);
+    EMU_MIDI_TerminalInput("play");
+    run_ms(1500);
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    n = EMU_MIDI_TxCaptureGet(notes, 256);
+    int presets = 0, lane = 0, note_ons = 0, values[128] = { 0 }, distinct = 0;
+    for(int i=0; i<n; ++i) {
+      if( !notes[i].is_cc ) {
+        note_ons += notes[i].velocity > 0;
+        continue;
+      }
+      if( notes[i].note == 71 && notes[i].velocity == 64 && lane == 0 )
+        ++presets;
+      if( notes[i].note == 72 ) {
+        ++lane;
+        if( !values[notes[i].velocity]++ )
+          ++distinct;
+      }
+    }
+    int ccplay_ok = presets == 1 && lane >= 8 && distinct >= 4 && note_ons == 0 &&
+      strncmp(&line[15], " +100", 5) == 0;
+    printf("%s: Gen CC track played: preset CC71 sent %d, CC72 lane %d events (%d values), notes %d, LCD \"%s\"\n",
+           ccplay_ok ? "ok  " : "FAIL", presets, lane, distinct, note_ons, line);
+    failed |= !ccplay_ok;
+
+    // FX: GP6 again; notes 65 and 62 held on bus 1 are the chord (Sort on,
+    // Hold off: the default 0x03 is Unsorted + Hold)
+    u8 prev_flags = SEQ_CC_Get(track, SEQ_CC_MODE_FLAGS);
+    SEQ_CC_Set(track, SEQ_CC_MODE_FLAGS, 0x00);
+    SEQ_UI_PageSet(SEQ_UI_PAGE_TRKMODE);
+    run_ms(100);
+    click_button(seq_hwcfg_button.gp[5]);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 0, line0);
+    SEQ_GEN_TrackGet(track, &g);
+    mios32_midi_package_t mp;
+    mp.ALL = 0;
+    mp.type = NoteOn;
+    mp.event = NoteOn;
+    mp.note = 65;
+    mp.velocity = 100;
+    SEQ_MIDI_IN_BusReceive(SEQ_CC_Get(track, SEQ_CC_BUSASG), mp, 0);
+    mp.note = 62;
+    SEQ_MIDI_IN_BusReceive(SEQ_CC_Get(track, SEQ_CC_BUSASG), mp, 0);
+    SEQ_UI_PageSet(SEQ_UI_PAGE_GEN);
+    run_ms(100);
+    click_button(seq_hwcfg_button.select); // pitch view (the CC view kept the view)
+    run_ms(100);
+    EMU_LCD_LineGet(1, 1, line);
+    EMU_MIDI_TxCaptureStart(USB0);
+    EMU_MIDI_TerminalInput("play");
+    run_ms(1500);
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    n = EMU_MIDI_TxCaptureGet(notes, 256);
+    int fx_ons = 0, fx_other = 0;
+    for(int i=0; i<n; ++i)
+      if( notes[i].velocity ) {
+        if( notes[i].note == 62 || notes[i].note == 65 ) ++fx_ons; else ++fx_other;
+      }
+    // released: nothing plays (Hold off)
+    mp.velocity = 0;
+    SEQ_MIDI_IN_BusReceive(SEQ_CC_Get(track, SEQ_CC_BUSASG), mp, 0);
+    mp.note = 65;
+    SEQ_MIDI_IN_BusReceive(SEQ_CC_Get(track, SEQ_CC_BUSASG), mp, 0);
+    EMU_MIDI_TxCaptureStart(USB0);
+    EMU_MIDI_TerminalInput("play");
+    run_ms(1000);
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    int after_release = 0;
+    n = EMU_MIDI_TxCaptureGet(notes, 256);
+    for(int i=0; i<n; ++i)
+      after_release += notes[i].velocity > 0;
+    int fx_ok = g.kind == GEN_KIND_FX && strstr(line0, ">Gen FX<") != NULL && fx_ons >= 4 &&
+      fx_other == 0 && after_release == 0 && strncmp(line, "FX Bus1: D-3 F-3", 16) == 0;
+    printf("%s: Gen FX track: %d notes from the held chord, %d others, %d after release, LCD \"%s\"\n",
+           fx_ok ? "ok  " : "FAIL", fx_ons, fx_other, after_release, line);
+    failed |= !fx_ok;
+    SEQ_CC_Set(track, SEQ_CC_MODE_FLAGS, prev_flags);
+    for(int i=0; i<7; ++i)
+      click_button(seq_hwcfg_button.select); // back to the rhythm view
   }
 
   // restore (group 1 was loaded again above, if the save test ran)

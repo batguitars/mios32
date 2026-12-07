@@ -16,9 +16,11 @@
 /////////////////////////////////////////////////////////////////////////////
 
 #include <mios32.h>
+#include <string.h>
 #include "seq_lcd.h"
 #include "seq_ui.h"
 #include "seq_cc.h"
+#include "seq_gen.h"
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -89,6 +91,22 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
     case SEQ_UI_ENCODER_GP5:
     case SEQ_UI_ENCODER_GP6:
       ui_selected_item = ITEM_MODE;
+      if( encoder == SEQ_UI_ENCODER_GP6 && incrementer == 0 &&
+	  SEQ_CC_Get(visible_track, SEQ_CC_MODE) == SEQ_CORE_TRKMODE_Gen ) {
+	// pressed again on a Gen track: next type Note -> CC -> FX
+	gen_track_t gt;
+	SEQ_GEN_TrackGet(visible_track, &gt);
+	u8 kind = (gt.kind + 1) % GEN_KIND_COUNT;
+	u8 track;
+	for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+	  if( !SEQ_UI_IsSelectedTrack(track) || SEQ_CC_Get(track, SEQ_CC_MODE) != SEQ_CORE_TRKMODE_Gen )
+	    continue;
+	  SEQ_GEN_TrackGet(track, &gt);
+	  gt.kind = kind;
+	  SEQ_GEN_TrackSet(track, &gt);
+	}
+	return 1;
+      }
       SEQ_UI_CC_Set(SEQ_CC_MODE, encoder-1);
       return 1;
 
@@ -252,13 +270,22 @@ static s32 LCD_Handler(u8 high_prio)
   }
 
   ///////////////////////////////////////////////////////////////////////////
-  const char mode_names[7][14] = {
+  char mode_names[7][14] = {
     ">off<        ",
     ">Normal<     ",
     ">Transpose<  ",
     ">Arpeggiator<",
     ">Gen<        "
   };
+  {
+    // Gen: with the track type (GP6 again switches it)
+    gen_track_t gt;
+    SEQ_GEN_TrackGet(visible_track, &gt);
+    if( gt.kind == GEN_KIND_CC )
+      memcpy(mode_names[4], ">Gen CC<     ", 14);
+    else if( gt.kind == GEN_KIND_FX )
+      memcpy(mode_names[4], ">Gen FX<     ", 14);
+  }
   int i;
   int selected_mode = SEQ_CC_Get(visible_track, SEQ_CC_MODE);
   for(i=0; i<5; ++i) {

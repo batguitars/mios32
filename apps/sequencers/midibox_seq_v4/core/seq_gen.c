@@ -26,6 +26,9 @@
 #include "seq_gen.h"
 #include "seq_par.h"
 #include "seq_robotize.h"
+#include "seq_midi_in.h"
+#include "seq_cc.h"
+#include "tasks.h"
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -49,6 +52,9 @@ static u32 gen_last_tick[SEQ_CORE_NUM_TRACKS]; // in GEN_PPQN ticks since the st
 static gen_track_t tick_track;
 static gen_event_t tick_events[SEQ_GEN_MAX_EVENTS];
 static gen_work_t tick_work;
+static gen_track_t tick_fx_track;
+
+static gen_cc_state_t cc_state[SEQ_CORE_NUM_TRACKS];
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -59,6 +65,7 @@ s32 SEQ_GEN_Init(u32 mode)
   u8 track;
   for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
     gen_state_reset(&gen_state[track]);
+    gen_cc_state_reset(&cc_state[track]);
     gen_start_tick[track] = 0;
     gen_last_tick[track] = 0;
   }
@@ -111,6 +118,7 @@ s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt)
 typedef char seq_gen_storage_check[(2 + GEN_PACKED_SIZE <= SEQ_GEN_CYCLES_OFFSET &&
 				    SEQ_GEN_CYCLES_OFFSET + 2 + sizeof(gen_cycles_t) <= SEQ_GEN_RANDOM_OFFSET &&
 				    SEQ_GEN_RANDOM_OFFSET + 2 + sizeof(gen_random_t) <= SEQ_GEN_LOCKS_OFFSET &&
+				    SEQ_GEN_CC_OFFSET + 2 + sizeof(gen_cc_t) <= SEQ_GEN_LOCKS_OFFSET &&
 				    SEQ_GEN_STORAGE_SIZE <= sizeof(seq_par_layer_value[0])) ? 1 : -1];
 
 // cycles in the parameter layer memory, NULL if there are none
@@ -245,6 +253,94 @@ s32 SEQ_GEN_LocksSet(u8 track, const gen_locks_t *l)
 }
 
 
+// CC knobs in the parameter layer memory, NULL if there are none
+static gen_cc_t *CcPtr(u8 track)
+{
+  u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_CC_OFFSET];
+  if( mem[0] != SEQ_GEN_STORAGE_MAGIC0 || mem[1] != SEQ_GEN_CC_MAGIC1 )
+    return NULL;
+  return (gen_cc_t *)&mem[2]; // only bytes: no alignment needed
+}
+
+s32 SEQ_GEN_CcGet(u8 track, gen_cc_t *c)
+{
+  const gen_cc_t *p = (track < SEQ_CORE_NUM_TRACKS) ? CcPtr(track) : NULL;
+  if( !p ) {
+    gen_cc_init(c);
+    gen_cc_reseed(c, (u16)(0x4321 + 0x101 * track));
+    return 0;
+  }
+  MIOS32_IRQ_Disable(); // consistent copy (evolution)
+  memcpy(c, p, sizeof(gen_cc_t));
+  MIOS32_IRQ_Enable();
+  gen_cc_sanitize(c);
+  return 1;
+}
+
+s32 SEQ_GEN_CcSet(u8 track, const gen_cc_t *c)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+
+  u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_CC_OFFSET];
+  MIOS32_IRQ_Disable();
+  mem[0] = SEQ_GEN_STORAGE_MAGIC0;
+  mem[1] = SEQ_GEN_CC_MAGIC1;
+  memcpy(&mem[2], c, sizeof(gen_cc_t));
+  MIOS32_IRQ_Enable();
+
+  return 0; // no error
+}
+
+static void CcSend(u8 track, u8 cc, u8 value)
+{
+  mios32_midi_package_t p;
+  p.ALL = 0;
+  p.type = CC;
+  p.event = CC;
+  p.chn = SEQ_CC_Get(track, SEQ_CC_MIDI_CHANNEL);
+  p.cc_number = cc & 0x7f;
+  p.value = value & 0x7f;
+  MUTEX_MIDIOUT_TAKE;
+  MIOS32_MIDI_SendPackage(SEQ_CC_Get(track, SEQ_CC_MIDI_PORT), p);
+  MUTEX_MIDIOUT_GIVE;
+}
+
+s32 SEQ_GEN_CcTouch(u8 track, u8 knob)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS || knob >= GEN_CC_KNOBS )
+    return -1;
+  gen_cc_t c;
+  SEQ_GEN_CcGet(track, &c);
+  MIOS32_IRQ_Disable();
+  u8 value = gen_cc_touch(&c, &cc_state[track], knob, gen_last_tick[track]);
+  MIOS32_IRQ_Enable();
+  CcSend(track, c.knob[knob].cc, value);
+  return 0;
+}
+
+s32 SEQ_GEN_CcSendPresets(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+  gen_cc_t c;
+  SEQ_GEN_CcGet(track, &c);
+  int k;
+  for(k=0; k<GEN_CC_KNOBS; ++k)
+    if( c.knob[k].flags & GEN_CC_PRESET )
+      SEQ_GEN_CcTouch(track, k);
+  return 0;
+}
+
+s32 SEQ_GEN_FxNotesGet(u8 track, u8 *notes, u8 max)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return 0;
+  seq_cc_trk_t *tcc = &seq_cc_trk[track];
+  return SEQ_MIDI_IN_ChordGet(tcc->busasg.bus, tcc->trkmode_flags.HOLD, !tcc->trkmode_flags.UNSORTED, notes, max);
+}
+
+
 /////////////////////////////////////////////////////////////////////////////
 // Playback position
 /////////////////////////////////////////////////////////////////////////////
@@ -305,6 +401,7 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
   if( t->state.FIRST_CLK ) {
     t->state.FIRST_CLK = 0;
     gen_state_reset(s);
+    gen_cc_state_reset(&cc_state[track]); // presets are sent again
     gen_start_tick[track] = bpm_tick;
   }
 
@@ -314,6 +411,44 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
 
   gen_track_t *gt = &tick_track;
   SEQ_GEN_TrackGet(track, gt);
+
+  if( gt->kind == GEN_KIND_CC ) {
+    // CC track: presets on the start, then the knob lanes
+    gen_cc_t *cc = CcPtr(track);
+    if( !cc )
+      return 0; // no knobs edited yet
+    gen_cc_event_t *ev = (gen_cc_event_t *)tick_events; // same size, reused
+    gen_last_tick[track] = rel_tick / TICKS_PER_GEN_TICK;
+    int num = gen_cc_tick(cc, &cc_state[track], gen_last_tick[track], ev,
+			  (SEQ_GEN_MAX_EVENTS * sizeof(gen_event_t)) / sizeof(gen_cc_event_t));
+    if( muted )
+      return 0;
+    seq_robotize_flags_t robotize_flags;
+    robotize_flags.ALL = 0;
+    int i;
+    for(i=0; i<num; ++i) {
+      mios32_midi_package_t p;
+      p.ALL = 0;
+      p.type = CC;
+      p.cable = track;
+      p.event = CC;
+      p.chn = tcc->midi_chn;
+      p.cc_number = ev[i].cc & 0x7f;
+      p.value = ev[i].value & 0x7f;
+      SEQ_CORE_ScheduleEvent(track, t, tcc, p, SEQ_MIDI_OUT_CCEvent, bpm_tick, 0, 0, robotize_flags);
+    }
+    return num;
+  }
+
+  if( gt->kind == GEN_KIND_FX ) {
+    // FX track: the notes held on the bus are the pitch menu
+    u8 notes[GEN_MAX_PITCHES];
+    int n = SEQ_GEN_FxNotesGet(track, notes, GEN_MAX_PITCHES);
+    if( gen_fx_menu(gt, notes, n, &tick_fx_track) > 0 )
+      *gt = tick_fx_track;
+    else
+      muted = 1; // nothing held: keep the position, play nothing
+  }
 
   gen_event_t *events = tick_events;
   s16 prev_pos = s->pos;

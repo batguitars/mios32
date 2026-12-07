@@ -1163,6 +1163,35 @@ s32 SEQ_MIDI_IN_TransposerNoteGet(u8 bus, u8 hold, u8 first_note)
 }
 
 /////////////////////////////////////////////////////////////////////////////
+// Copies the notes held on a bus (the arp stacks) for Gen FX tracks.
+// Returns the number of notes (max. 'max'; with hold max. 4)
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_MIDI_IN_ChordGet(u8 bus, u8 hold, u8 sorted, u8 *notes, u8 max)
+{
+  if( bus >= SEQ_MIDI_IN_NUM_BUSSES )
+    return 0;
+
+  notestack_item_t *note_ptr;
+  u8 num_notes;
+  if( sorted )
+    note_ptr = hold ? arp_sorted_hold[bus] : bus_notestack[bus][BUS_NOTESTACK_ARP_SORTED].note_items;
+  else
+    note_ptr = hold ? arp_unsorted_hold[bus] : bus_notestack[bus][BUS_NOTESTACK_ARP_UNSORTED].note_items;
+
+  if( hold ) {
+    for(num_notes=0; num_notes<4; ++num_notes)
+      if( !note_ptr[num_notes].note )
+	break;
+  } else
+    num_notes = bus_notestack[bus][sorted ? BUS_NOTESTACK_ARP_SORTED : BUS_NOTESTACK_ARP_UNSORTED].len;
+
+  u8 i;
+  for(i=0; i<num_notes && i<max; ++i)
+    notes[i] = note_ptr[i].note;
+  return i;
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // Returns the note for arp mode, expected key_num range: 0..3
 // if -1, the stack is empty
 // if bit 7 is set, the last key of the stack has been played

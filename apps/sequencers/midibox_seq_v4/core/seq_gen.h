@@ -37,6 +37,10 @@
 #define SEQ_GEN_CYCLES_MAGIC1    'C'
 #define SEQ_GEN_RANDOM_OFFSET    384
 #define SEQ_GEN_RANDOM_MAGIC1    'R'
+// CC tracks: 'G', 'K' and gen_cc_t at offset 128 (instead of cycles and
+// random lanes, which CC tracks don't use; written on the first CC edit)
+#define SEQ_GEN_CC_OFFSET        128
+#define SEQ_GEN_CC_MAGIC1        'K'
 #define SEQ_GEN_LOCKS_OFFSET     704
 #define SEQ_GEN_LOCKS_MAGIC1     'L'
 #define SEQ_GEN_STORAGE_SIZE     (SEQ_GEN_LOCKS_OFFSET + 2 + sizeof(gen_locks_t))
@@ -67,6 +71,17 @@ extern s32 SEQ_GEN_RandomGet(u8 track, gen_random_t *r);
 extern s32 SEQ_GEN_RandomSet(u8 track, const gen_random_t *r);
 // lane step of a target that plays now (0..15)
 extern s32 SEQ_GEN_RandomPosGet(u8 track, u8 target);
+
+// CC tracks: knobs (defaults if there are none)
+extern s32 SEQ_GEN_CcGet(u8 track, gen_cc_t *c);
+extern s32 SEQ_GEN_CcSet(u8 track, const gen_cc_t *c);
+// a knob was turned: sends its CC now (UI task)
+extern s32 SEQ_GEN_CcTouch(u8 track, u8 knob);
+// sends the preset knobs now
+extern s32 SEQ_GEN_CcSendPresets(u8 track);
+
+// FX tracks: notes held on the track's bus (0: none)
+extern s32 SEQ_GEN_FxNotesGet(u8 track, u8 *notes, u8 max);
 
 // per-step locks and retrigger steps (empty if there are none)
 extern s32 SEQ_GEN_LocksGet(u8 track, gen_locks_t *l);

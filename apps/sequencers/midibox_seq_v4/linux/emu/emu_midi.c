@@ -98,6 +98,7 @@ long EMU_MIDI_ClockGapMaxGet(int reset)
 static pthread_mutex_t capture_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int capture_port_ix = -1;
 static int capture_num;
+static int capture_cc;
 static emu_midi_note_t capture_buf[TX_CAPTURE_SIZE];
 
 static void tx_capture(int port_ix, const u8 *msg)
@@ -108,7 +109,8 @@ static void tx_capture(int port_ix, const u8 *msg)
     n->tick = SEQ_BPM_TickGet();
     n->chn = msg[0] & 0x0f;
     n->note = msg[1];
-    n->velocity = ((msg[0] & 0xf0) == 0x90) ? msg[2] : 0;
+    n->is_cc = (msg[0] & 0xf0) == 0xb0;
+    n->velocity = (((msg[0] & 0xf0) == 0x90) || n->is_cc) ? msg[2] : 0;
   }
   pthread_mutex_unlock(&capture_mutex);
 }
@@ -127,6 +129,9 @@ static void tx_stats(int port_ix, const u8 *buffer, int len)
         if( port_ix >= 0 && port_ix < NUM_PORTS )
           ++tx_port_note_on_ctr[port_ix];
       }
+      tx_capture(port_ix, &buffer[i]);
+    }
+    else if( (buffer[i] & 0xf0) == 0xb0 && i+2 < len && capture_cc ) {
       tx_capture(port_ix, &buffer[i]);
     }
   }
@@ -159,6 +164,16 @@ void EMU_MIDI_TxCaptureStart(mios32_midi_port_t port)
   pthread_mutex_lock(&capture_mutex);
   capture_port_ix = tx_port_ix(port);
   capture_num = 0;
+  capture_cc = 0;
+  pthread_mutex_unlock(&capture_mutex);
+}
+
+// the same, CCs are captured as well (is_cc = 1)
+void EMU_MIDI_TxCaptureStartCC(mios32_midi_port_t port)
+{
+  EMU_MIDI_TxCaptureStart(port);
+  pthread_mutex_lock(&capture_mutex);
+  capture_cc = 1;
   pthread_mutex_unlock(&capture_mutex);
 }
 

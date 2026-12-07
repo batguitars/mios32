@@ -48,9 +48,11 @@ typedef struct {
   u32 tick;      // SEQ_BPM_TickGet() when sent
   u8  chn;
   u8  note;
-  u8  velocity;  // 0 = note off
+  u8  velocity;  // 0 = note off; CC: the value
+  u8  is_cc;     // 1: CC (note = CC number), only with EMU_MIDI_TxCaptureStartCC()
 } emu_midi_note_t;
 extern void EMU_MIDI_TxCaptureStart(mios32_midi_port_t port);
+extern void EMU_MIDI_TxCaptureStartCC(mios32_midi_port_t port); // notes and CCs
 extern int  EMU_MIDI_TxCaptureGet(emu_midi_note_t *notes, int max);
 extern long EMU_MIDI_ClockGapMaxGet(int reset);
 

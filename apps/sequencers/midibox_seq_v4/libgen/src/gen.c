@@ -186,10 +186,13 @@ void gen_track_init(gen_track_t *t)
   t->delay = 0;
   t->probability = 0;
   t->prob_phase = 0;
+  t->kind = GEN_KIND_NOTE;
 }
 
 void gen_track_sanitize(gen_track_t *t)
 {
+  if( t->kind >= GEN_KIND_COUNT )
+    t->kind = GEN_KIND_NOTE;
   t->steps = clamp_u8(t->steps, GEN_MIN_STEPS, GEN_MAX_STEPS);
   t->pulses = clamp_u8(t->pulses, 0, t->steps);
   t->rotate = (uint8_t)(t->rotate % t->steps);
@@ -291,7 +294,8 @@ int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
     a->timing_mult == b->timing_mult &&
     a->delay == b->delay &&
     a->probability == b->probability &&
-    a->prob_phase == b->prob_phase;
+    a->prob_phase == b->prob_phase &&
+    a->kind == b->kind;
 }
 
 static uint16_t div_ticks(uint8_t division, uint16_t free_div)
@@ -1152,34 +1156,21 @@ uint8_t gen_random_pos(const gen_random_t *r, uint8_t target, const gen_state_t 
 /* lane value now, 0..255, with slew: glides from the previous lane step
  * over 'slew' % of the lane step. frac = position in the lane step, 0..255.
  * New lane steps may get new values (evolution). */
-static int lane_now(gen_random_t *r, gen_state_t *s, uint8_t target, uint32_t frac,
-                    uint8_t pos)
+static uint8_t lane_value(const gen_lane_t *l, unsigned step)
 {
-  gen_lane_t *l = &r->lane[target];
-  int v, prev;
+  return l->value[(step + l->phase) % GEN_LANE_STEPS];
+}
+
+/* lane value with slew; cycle lanes keep their value for the whole loop:
+ * slew mixes in up to half of the previous value */
+static int lane_slewed(const gen_lane_t *l, int is_cycle, uint32_t frac, uint8_t pos)
+{
   uint32_t slew = l->slew > 100 ? 100 : l->slew;
-
-  if( s->lane_pos[target] != pos ) {
-    uint8_t old = s->lane_pos[target];
-    if( old < GEN_LANE_STEPS && r->evolution ) {
-      if( s->rng == 0 )
-        s->rng = hash32((uint32_t)r->seed[0] | (uint32_t)r->seed[1] << 8 | 0x10000u) | 1u;
-      s->rng ^= s->rng << 13;
-      s->rng ^= s->rng >> 17;
-      s->rng ^= s->rng << 5;
-      if( (s->rng >> 8) % 100u < r->evolution )
-        l->value[(old + l->phase) % GEN_LANE_STEPS] = (uint8_t)(s->rng >> 24);
-    }
-    s->lane_pos[target] = pos;
-  }
-
-  v = gen_random_value(r, target, pos);
+  int v = lane_value(l, pos), prev;
   if( slew == 0 )
     return v;
-  prev = gen_random_value(r, target, (uint8_t)((pos + GEN_LANE_STEPS - 1) % GEN_LANE_STEPS));
-  /* cycle lanes keep their value for the whole loop: slew mixes in up to
-   * half of the previous value */
-  if( gen_random_is_cycle(target) )
+  prev = lane_value(l, (pos + GEN_LANE_STEPS - 1u) % GEN_LANE_STEPS);
+  if( is_cycle )
     return v + (prev - v) * (int)slew / 200;
   {
     uint32_t glide = slew * 256u / 100u; /* 0..256 */
@@ -1187,6 +1178,35 @@ static int lane_now(gen_random_t *r, gen_state_t *s, uint8_t target, uint32_t fr
       return v;
     return prev + (v - prev) * (int)frac / (int)glide;
   }
+}
+
+/* a lane reaches lane step pos: the step it left may get a new value */
+static void lane_evolve(gen_lane_t *l, uint8_t *last_pos, uint32_t *rng, uint8_t evolution,
+                        const uint8_t seed[2], uint8_t pos)
+{
+  if( *last_pos == pos )
+    return;
+  if( *last_pos < GEN_LANE_STEPS && evolution ) {
+    if( *rng == 0 )
+      *rng = hash32((uint32_t)seed[0] | (uint32_t)seed[1] << 8 | 0x10000u) | 1u;
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    if( (*rng >> 8) % 100u < evolution )
+      l->value[(*last_pos + l->phase) % GEN_LANE_STEPS] = (uint8_t)(*rng >> 24);
+  }
+  *last_pos = pos;
+}
+
+/* lane value now, 0..255, with slew: glides from the previous lane step
+ * over 'slew' % of the lane step. frac = position in the lane step, 0..255.
+ * New lane steps may get new values (evolution). */
+static int lane_now(gen_random_t *r, gen_state_t *s, uint8_t target, uint32_t frac,
+                    uint8_t pos)
+{
+  gen_lane_t *l = &r->lane[target];
+  lane_evolve(l, &s->lane_pos[target], &s->rng, r->evolution, r->seed, pos);
+  return lane_slewed(l, gen_random_is_cycle(target), frac, pos);
 }
 
 /* per note value for poly lanes */
@@ -1488,6 +1508,222 @@ int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
              gen_event_t *events, int max_events)
 {
   return gen_tick_cycles(t, NULL, s, tick, events, max_events);
+}
+
+/* ---- CC tracks ---- */
+
+void gen_cc_reseed(gen_cc_t *c, uint16_t seed)
+{
+  unsigned k, i;
+  c->seed[0] = (uint8_t)seed;
+  c->seed[1] = (uint8_t)(seed >> 8);
+  for(k = 0; k < GEN_CC_KNOBS; ++k) {
+    c->knob[k].lane.target = (uint8_t)k;
+    for(i = 0; i < GEN_LANE_STEPS; ++i)
+      c->knob[k].lane.value[i] = lane_init_value(seed, 0x40u + k, i);
+  }
+}
+
+void gen_cc_init(gen_cc_t *c)
+{
+  unsigned k;
+  memset(c, 0, sizeof(*c));
+  c->version = GEN_CC_VERSION;
+  c->rate = GEN_DIV_1_16;
+  for(k = 0; k < GEN_CC_KNOBS; ++k) {
+    c->knob[k].cc = (uint8_t)(GEN_CC_FIRST + k);
+    c->knob[k].value = 64;
+  }
+  gen_cc_reseed(c, 0x4321);
+}
+
+void gen_cc_sanitize(gen_cc_t *c)
+{
+  unsigned k;
+  if( c->version != GEN_CC_VERSION ) {
+    gen_cc_init(c);
+    return;
+  }
+  if( c->rate >= GEN_DIV_FREE )
+    c->rate = GEN_DIV_1_16;
+  c->evolution = clamp_u8(c->evolution, 0, 100);
+  for(k = 0; k < GEN_CC_KNOBS; ++k) {
+    gen_cc_knob_t *n = &c->knob[k];
+    int a = (int8_t)n->lane.amount;
+    n->cc &= 0x7f;
+    n->value &= 0x7f;
+    n->flags &= GEN_CC_PRESET;
+    n->lane.target = (uint8_t)k;
+    if( a > GEN_RANDOM_AMOUNT_MAX ) a = GEN_RANDOM_AMOUNT_MAX;
+    if( a < -GEN_RANDOM_AMOUNT_MAX ) a = -GEN_RANDOM_AMOUNT_MAX;
+    n->lane.amount = (uint8_t)(int8_t)a;
+    n->lane.phase = (uint8_t)(n->lane.phase % GEN_LANE_STEPS);
+    n->lane.slew = clamp_u8(n->lane.slew, 0, 100);
+  }
+}
+
+void gen_cc_state_reset(gen_cc_state_t *s)
+{
+  memset(s, 0, sizeof(*s));
+  memset(s->last, 0xff, sizeof(s->last));
+  memset(s->lane_pos, 0xff, sizeof(s->lane_pos));
+}
+
+static uint32_t cc_rate_ticks(const gen_cc_t *c)
+{
+  return div_ticks(c->rate < GEN_DIV_FREE ? c->rate : GEN_DIV_1_16, 0);
+}
+
+static int cc_amount(const gen_cc_knob_t *n)
+{
+  int a = (int8_t)n->lane.amount;
+  return a > GEN_RANDOM_AMOUNT_MAX ? GEN_RANDOM_AMOUNT_MAX :
+    (a < -GEN_RANDOM_AMOUNT_MAX ? -GEN_RANDOM_AMOUNT_MAX : a);
+}
+
+/* knob value with a lane value 0..255 */
+static uint8_t cc_mix(const gen_cc_knob_t *n, int lv)
+{
+  int a = cc_amount(n);
+  int v = (n->value & 0x7f) + (lv - 128) * a * 64 / (128 * 100);
+  return (uint8_t)(v < 0 ? 0 : (v > 127 ? 127 : v));
+}
+
+uint8_t gen_cc_output(const gen_cc_t *c, const gen_cc_state_t *s, uint8_t knob,
+                      uint32_t tick)
+{
+  const gen_cc_knob_t *n;
+  uint32_t rt = cc_rate_ticks(c);
+  (void)s;
+  if( knob >= GEN_CC_KNOBS )
+    return 0;
+  n = &c->knob[knob];
+  if( cc_amount(n) == 0 )
+    return n->value & 0x7f;
+  return cc_mix(n, lane_slewed(&n->lane, 0, (tick % rt) * 256u / rt,
+                               (uint8_t)((tick / rt) % GEN_LANE_STEPS)));
+}
+
+uint8_t gen_cc_touch(const gen_cc_t *c, gen_cc_state_t *s, uint8_t knob, uint32_t tick)
+{
+  uint8_t v = gen_cc_output(c, s, knob, tick);
+  if( knob < GEN_CC_KNOBS )
+    s->last[knob] = v;
+  return v;
+}
+
+int gen_cc_tick(gen_cc_t *c, gen_cc_state_t *s, uint32_t tick,
+                gen_cc_event_t *events, int max_events)
+{
+  int count = 0;
+  unsigned k;
+  uint32_t rt = cc_rate_ticks(c);
+
+  if( max_events < 0 )
+    max_events = 0;
+
+  if( !s->started ) {
+    s->started = 1;
+    s->grid = tick;
+    for(k = 0; k < GEN_CC_KNOBS && count < max_events; ++k) {
+      if( !(c->knob[k].flags & GEN_CC_PRESET) )
+        continue;
+      events[count].cc = c->knob[k].cc & 0x7f;
+      events[count].value = gen_cc_output(c, s, (uint8_t)k, tick);
+      events[count].offset = 0;
+      s->last[k] = events[count].value;
+      ++count;
+    }
+  }
+
+  if( (int32_t)(tick - s->grid) > (int32_t)(16 * GEN_PPQN) )
+    s->grid = tick - 16 * GEN_PPQN;
+
+  for(; (int32_t)(tick - s->grid) >= 0; ++s->grid) {
+    uint32_t g = s->grid;
+    if( g % GEN_CC_RES )
+      continue;
+    for(k = 0; k < GEN_CC_KNOBS; ++k) {
+      gen_cc_knob_t *n = &c->knob[k];
+      uint8_t v;
+      if( cc_amount(n) == 0 )
+        continue;
+      lane_evolve(&n->lane, &s->lane_pos[k], &s->rng, c->evolution, c->seed,
+                  (uint8_t)((g / rt) % GEN_LANE_STEPS));
+      v = gen_cc_output(c, s, (uint8_t)k, g);
+      if( v == s->last[k] || count >= max_events )
+        continue;
+      events[count].cc = n->cc & 0x7f;
+      events[count].value = v;
+      events[count].offset = 0;
+      s->last[k] = v;
+      ++count;
+    }
+  }
+  return count;
+}
+
+/* ---- FX tracks ---- */
+
+void gen_fx_reset(gen_fx_t *fx)
+{
+  memset(fx, 0, sizeof(*fx));
+}
+
+void gen_fx_note(gen_fx_t *fx, uint8_t note, int on, int hold)
+{
+  int i, k = -1, n = fx->count > GEN_MAX_PITCHES ? GEN_MAX_PITCHES : fx->count;
+  note &= 0x7f;
+  for(i = 0; i < n; ++i)
+    if( fx->notes[i] == note )
+      k = i;
+
+  if( on ) {
+    if( hold && fx->down == 0 )
+      n = 0;               /* a new chord */
+    if( fx->down < 255 )
+      ++fx->down;
+    if( k >= 0 && n > 0 ) {
+      fx->count = (uint8_t)n;
+      return;
+    }
+    if( n < GEN_MAX_PITCHES )
+      fx->notes[n++] = note;
+    fx->count = (uint8_t)n;
+  } else {
+    if( fx->down )
+      --fx->down;
+    if( !hold && k >= 0 ) {
+      for(i = k; i < n - 1; ++i)
+        fx->notes[i] = fx->notes[i+1];
+      fx->count = (uint8_t)(n - 1);
+    }
+  }
+}
+
+int gen_fx_menu(const gen_track_t *t, const uint8_t *notes, int count, gen_track_t *out)
+{
+  int i, j, n = 0;
+  *out = *t;
+  if( count <= 0 )
+    return 0;
+  for(i = 0; i < count && n < GEN_MAX_PITCHES; ++i) {
+    uint8_t v = notes[i] & 0x7f;
+    for(j = 0; j < n && out->pitches[j] != v; ++j)
+      ;
+    if( j < n )
+      continue;            /* twice */
+    /* sorted insert */
+    for(j = n; j > 0 && out->pitches[j-1] > v; --j)
+      out->pitches[j] = out->pitches[j-1];
+    out->pitches[j] = v;
+    ++n;
+  }
+  for(i = n; i < GEN_MAX_PITCHES; ++i)
+    out->pitches[i] = 0;
+  out->num_pitches = (uint8_t)n;
+  out->harmony_next = 0;
+  return n;
 }
 
 /* ---- parameters by ID ---- */
@@ -2112,6 +2348,8 @@ size_t gen_track_pack(const gen_track_t *t, uint8_t *buf, size_t size)
   buf[59] = (uint8_t)t->delay;
   buf[60] = (uint8_t)t->probability;
   buf[61] = t->prob_phase;
+  /* version 7 */
+  buf[62] = t->kind;
   return GEN_PACKED_SIZE;
 }
 
@@ -2123,7 +2361,8 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
       (buf[0] == 3 && size < GEN_PACKED_SIZE_V3) ||
       (buf[0] == 4 && size < GEN_PACKED_SIZE_V4) ||
       (buf[0] == 5 && size < GEN_PACKED_SIZE_V5) ||
-      (buf[0] == 6 && size < GEN_PACKED_SIZE) ) {
+      (buf[0] == 6 && size < GEN_PACKED_SIZE_V6) ||
+      (buf[0] == 7 && size < GEN_PACKED_SIZE) ) {
     gen_track_init(t);
     return -1;
   }
@@ -2177,6 +2416,8 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
     t->probability = (int8_t)buf[60];
     t->prob_phase = buf[61];
   }
+  if( buf[0] >= 7 )
+    t->kind = buf[62];
   gen_track_sanitize(t);
   return 0;
 }

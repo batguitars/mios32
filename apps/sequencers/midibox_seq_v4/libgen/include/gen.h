@@ -128,6 +128,14 @@ typedef enum {
 } gen_division_t;
 
 /* Persistent parameters of one Gen track (one pattern). */
+/* track types */
+typedef enum {
+  GEN_KIND_NOTE = 0,  /* notes from the pitch menu */
+  GEN_KIND_CC,        /* CC knobs (gen_cc_t), no notes */
+  GEN_KIND_FX,        /* notes from MIDI in replace the pitch menu */
+  GEN_KIND_COUNT
+} gen_kind_t;
+
 typedef struct {
   uint8_t  steps;      /* GEN_MIN_STEPS..GEN_MAX_STEPS */
   uint8_t  pulses;     /* Euclidean pulses, 0..steps */
@@ -174,6 +182,8 @@ typedef struct {
   int8_t   delay;                      /* +/-GEN_DELAY_MAX ticks */
   int8_t   probability;                /* +/-GEN_PROB_MAX */
   uint8_t  prob_phase;                 /* selects which notes are silenced */
+  /* version 7 */
+  uint8_t  kind;                       /* gen_kind_t */
 } gen_track_t;
 
 /* ---- parameter IDs (cycles, later random and step locks) ---- */
@@ -517,6 +527,81 @@ void     gen_locks_follow(gen_locks_t *l, const gen_track_t *before,
 int      gen_retrig(const gen_locks_t *l, uint8_t step);
 void     gen_retrig_set(gen_locks_t *l, uint8_t step, int on);
 
+/* ---- CC tracks ----
+ * 14 knobs, each sends a CC: live when turned (host), on start if it is a
+ * preset, and while a random lane with an amount != 0 moves it (lane
+ * values -128..127 around the knob value, amount -100..100, - inverts).
+ * Only bytes, no padding. */
+#define GEN_CC_KNOBS         14
+#define GEN_CC_FIRST         70    /* default CC numbers 70..83 */
+#define GEN_CC_VERSION       1
+#define GEN_CC_PRESET        1     /* knob flag: sent when the track starts */
+#define GEN_CC_RES           4     /* lanes are evaluated every 4 ticks (24 PPQN) */
+
+typedef struct {
+  uint8_t  cc;                     /* CC number 0..127 */
+  uint8_t  value;                  /* 0..127 */
+  uint8_t  flags;                  /* GEN_CC_PRESET */
+  gen_lane_t lane;
+} gen_cc_knob_t;
+
+typedef struct {
+  uint8_t  version;                /* GEN_CC_VERSION */
+  uint8_t  rate;                   /* lane rate: division (not GEN_DIV_FREE) */
+  uint8_t  evolution;              /* 0..100 % */
+  uint8_t  seed[2];
+  uint8_t  reserved;
+  gen_cc_knob_t knob[GEN_CC_KNOBS];
+} gen_cc_t;
+
+/* playback state of a CC track (not persistent) */
+typedef struct {
+  uint32_t grid;                   /* next tick to process */
+  uint32_t rng;
+  uint8_t  started;
+  uint8_t  last[GEN_CC_KNOBS];     /* value sent last, 0xff: none */
+  uint8_t  lane_pos[GEN_CC_KNOBS];
+} gen_cc_state_t;
+
+typedef struct {
+  uint8_t  cc;
+  uint8_t  value;
+  uint16_t offset;                 /* always 0: sent now */
+} gen_cc_event_t;
+
+void     gen_cc_init(gen_cc_t *c);
+void     gen_cc_sanitize(gen_cc_t *c);
+void     gen_cc_reseed(gen_cc_t *c, uint16_t seed);
+void     gen_cc_state_reset(gen_cc_state_t *s);
+/* Value a knob sends now (knob value with its lane at the tick). */
+uint8_t  gen_cc_output(const gen_cc_t *c, const gen_cc_state_t *s, uint8_t knob,
+                       uint32_t tick);
+/* A knob was turned: returns the value to send now and remembers it as
+ * sent (the host sends it, also when stopped). */
+uint8_t  gen_cc_touch(const gen_cc_t *c, gen_cc_state_t *s, uint8_t knob, uint32_t tick);
+/* CCs to send up to 'tick': presets on the first call, then knobs whose
+ * lane changed their value. Evolution changes the lane values in c. */
+int      gen_cc_tick(gen_cc_t *c, gen_cc_state_t *s, uint32_t tick,
+                     gen_cc_event_t *events, int max_events);
+
+/* ---- FX tracks ----
+ * Held notes from MIDI in replace the pitch menu. gen_fx_t collects them
+ * for hosts without a note stack. */
+typedef struct {
+  uint8_t  count;                  /* notes in the chord */
+  uint8_t  down;                   /* keys held */
+  uint8_t  notes[GEN_MAX_PITCHES];
+} gen_fx_t;
+
+void     gen_fx_reset(gen_fx_t *fx);
+/* hold: the chord stays after the keys are released, until a new key is
+ * pressed with all keys up */
+void     gen_fx_note(gen_fx_t *fx, uint8_t note, int on, int hold);
+/* The track with the notes as its pitch menu (sorted, max. 8). Returns
+ * the number of notes; 0: no notes (out = t, nothing should play). */
+int      gen_fx_menu(const gen_track_t *t, const uint8_t *notes, int count,
+                     gen_track_t *out);
+
 /* ---- random lanes ---- */
 
 /* Short name (max. 5 characters). */
@@ -584,13 +669,14 @@ int      gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t
 uint32_t gen_rel_tick(const gen_state_t *s, uint32_t tick);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    6
+#define GEN_PACK_VERSION    7
 #define GEN_PACKED_SIZE_V1  27
 #define GEN_PACKED_SIZE_V2  42
 #define GEN_PACKED_SIZE_V3  45
 #define GEN_PACKED_SIZE_V4  51
 #define GEN_PACKED_SIZE_V5  54
-#define GEN_PACKED_SIZE     62    /* size of the current version */
+#define GEN_PACKED_SIZE_V6  62
+#define GEN_PACKED_SIZE     63    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */
