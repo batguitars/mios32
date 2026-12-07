@@ -206,6 +206,21 @@ typedef struct {
   uint8_t  edit[GEN_MAX_CYCLE_EDITS][3]; /* slot, gen_param_t, value */
 } gen_cycles_t;
 
+/* ---- per-step locks and retrigger ----
+ * Parameter values locked to a step (see gen_lockable()), from a pool
+ * shared by all steps, and retrigger steps: they restart the style, the
+ * phrase, the groove and the rate lanes. Only bytes, no padding. */
+#define GEN_MAX_LOCKS        64
+#define GEN_LOCKS_VERSION    1
+
+typedef struct {
+  uint8_t  version;                /* GEN_LOCKS_VERSION */
+  uint8_t  count;                  /* used entries */
+  uint8_t  reserved[2];
+  uint8_t  retrig[GEN_MAX_STEPS / 8]; /* bit n = step n retriggers */
+  uint8_t  lock[GEN_MAX_LOCKS][3]; /* step, gen_param_t, value */
+} gen_locks_t;
+
 /* ---- random lanes ----
  * A lane is a 16-step sequence of random values (0..255) for one target.
  * Cycle lanes move one step per loop of the track, rate lanes one step per
@@ -264,6 +279,7 @@ typedef struct {
   uint32_t pulse;      /* pulse number of the origin (tail mode: its notes) */
   uint8_t  velocity;   /* velocity of the origin pulse (with accent) */
   uint8_t  silent;     /* the origin pulse was silenced (probability < 0) */
+  uint8_t  step;       /* step of the origin pulse (its locks apply) */
 } gen_repeat_t;
 
 /* Playback state of one track. Not persistent. */
@@ -276,6 +292,7 @@ typedef struct {
   int32_t  cycle_shift; /* cycles skipped (+) or repeated (-) by random */
   uint32_t rng;         /* random evolution */
   uint8_t  lane_pos[GEN_R_COUNT]; /* lane step read last, 0xff: none yet */
+  uint32_t origin;      /* grid tick of the last retrigger (0 after reset) */
 } gen_state_t;
 
 /* One note produced by gen_tick(). */
@@ -474,6 +491,32 @@ int      gen_cycle_store(gen_cycles_t *c, uint8_t slot, const gen_track_t *t,
 void     gen_cycles_follow(gen_cycles_t *c, const gen_track_t *before,
                            const gen_track_t *after);
 
+/* ---- per-step locks and retrigger ---- */
+
+/* 1 if a parameter can be locked to a step (not the rhythm structure,
+ * phrase/groove shapes, timing and delay). */
+int      gen_lockable(uint8_t id);
+void     gen_locks_init(gen_locks_t *l);
+void     gen_locks_sanitize(gen_locks_t *l);
+/* Like the cycle functions, with steps instead of slots.
+ * gen_lock_set() returns -2 for parameters that can't be locked,
+ * gen_lock_store() -2 if one of them changed (not stored). */
+int      gen_lock_get(const gen_locks_t *l, uint8_t step, uint8_t id, int *value);
+int      gen_lock_set(gen_locks_t *l, uint8_t step, uint8_t id, int value);
+void     gen_lock_unset(gen_locks_t *l, uint8_t step, uint8_t id);
+int      gen_lock_count(const gen_locks_t *l, uint8_t step);
+void     gen_lock_clear(gen_locks_t *l, uint8_t step);
+void     gen_lock_clear_param(gen_locks_t *l, uint8_t id);
+int      gen_lock_copy(gen_locks_t *l, uint8_t from, uint8_t to);
+int      gen_lock_apply(const gen_track_t *t, const gen_locks_t *l, uint8_t step,
+                        gen_track_t *out);
+int      gen_lock_store(gen_locks_t *l, uint8_t step, const gen_track_t *t,
+                        const gen_track_t *before, const gen_track_t *after);
+void     gen_locks_follow(gen_locks_t *l, const gen_track_t *before,
+                          const gen_track_t *after);
+int      gen_retrig(const gen_locks_t *l, uint8_t step);
+void     gen_retrig_set(gen_locks_t *l, uint8_t step, int on);
+
 /* ---- random lanes ---- */
 
 /* Short name (max. 5 characters). */
@@ -511,10 +554,34 @@ int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
 int      gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
                          uint32_t tick, gen_event_t *events, int max_events);
 
-/* Like gen_tick(), with cycles and random lanes (c and r may be NULL).
- * Evolution changes the lane values in r. */
+/* Like gen_tick(), with cycles, random lanes and step locks (c, r and l
+ * may be NULL). Evolution changes the lane values in r. The locks of a
+ * step apply until the next step (also to its repeats). */
 int      gen_tick_full(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
-                       gen_state_t *s, uint32_t tick, gen_event_t *events, int max_events);
+                       const gen_locks_t *l, gen_state_t *s, uint32_t tick,
+                       gen_event_t *events, int max_events);
+
+/* Scratch memory of gen_tick_work(): hosts with small stacks keep one
+ * static instance and use it for all tracks one after another. */
+typedef struct {
+  int16_t amount[GEN_R_COUNT];
+  int16_t value[GEN_R_COUNT];
+} gen_lanes_now_t;
+
+typedef struct {
+  gen_track_t cyc, lock, rnd;   /* parameters with cycle, locks, random */
+  gen_lanes_now_t lanes;
+} gen_work_t;
+
+/* gen_tick_full() with scratch memory from the caller (about 250 bytes
+ * less stack). */
+int      gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
+                       const gen_locks_t *l, gen_state_t *s, uint32_t tick,
+                       gen_event_t *events, int max_events, gen_work_t *w);
+
+/* Generator tick relative to the last retrigger (phrase, groove and rate
+ * lane positions). */
+uint32_t gen_rel_tick(const gen_state_t *s, uint32_t tick);
 
 /* ---- storage ---- */
 #define GEN_PACK_VERSION    6

@@ -11,6 +11,7 @@
 #include "gen.h"
 
 #include <string.h>
+#include <stdint.h>
 
 static const uint16_t division_ticks[GEN_DIV_FREE] = {
   4 * GEN_PPQN,       /* 1/1  */
@@ -786,6 +787,7 @@ void gen_state_reset(gen_state_t *s)
   s->grid = 0;
   s->cycle_shift = 0;
   s->rng = 0;
+  s->origin = 0;
   memset(s->lane_pos, 0xff, sizeof(s->lane_pos));
   gen_repeats_stop(s);
 }
@@ -932,7 +934,7 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t 
   {
     uint32_t pulse = s->pulses++;
     uint16_t first = gen_repeat_ticks(t);
-    uint8_t velocity = gen_accent_velocity(t, (uint8_t)next, g);
+    uint8_t velocity = gen_accent_velocity(t, (uint8_t)next, g - s->origin);
     int silent_all = t->probability < 0 && gen_prob_silenced(t, pulse, 0);
     int silent = silent_all || (t->probability > 0 && gen_prob_silenced(t, pulse, 0));
     int i, slot = 0;
@@ -957,28 +959,36 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t 
       s->rep[slot].next = g + first;
       s->rep[slot].velocity = velocity;
       s->rep[slot].silent = (uint8_t)silent_all;
+      s->rep[slot].step = (uint8_t)next;
     }
 
     if( silent )
       return count;
-    return emit(t, pulse, g, (int32_t)(g - tick) + gen_timing_shift(t, g) + t->delay,
+    return emit(t, pulse, g - s->origin, (int32_t)(g - tick) + gen_timing_shift(t, g) + t->delay,
                 velocity, t->repeats > 0 ? gen_repeat_gate(t, first) : gen_gate_length(t),
                 events, count, max_events);
   }
 }
 
-static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t tick,
-                       gen_event_t *events, int count, int max_events)
+/* parameters of a repeat chain: those of its origin step (step locks) */
+typedef const gen_track_t *(*chain_fn_t)(void *ctx, uint8_t step);
+
+static int repeat_tick(const gen_track_t *t0, gen_state_t *s, uint32_t g, uint32_t tick,
+                       gen_event_t *events, int count, int max_events,
+                       chain_fn_t chain_params, void *ctx)
 {
   int i;
 
   for(i = 0; i < GEN_MAX_TAILS; ++i) {
     gen_repeat_t *r = &s->rep[i];
+    const gen_track_t *t = t0;
     uint32_t pulse, interval;
     int velocity;
 
     if( !r->active || (int32_t)(g - r->next) < 0 )
       continue;
+    if( chain_params )
+      t = chain_params(ctx, r->step);
 
     if( t->repeats == 0 || (t->repeats != GEN_REPEATS_INF && r->done >= t->repeats) ) {
       r->active = 0; /* the number of repeats was reduced meanwhile */
@@ -995,7 +1005,7 @@ static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_
 
     interval = next_interval(t, r->interval);
     if( !r->silent && !(t->probability > 0 && gen_prob_silenced(t, r->pulse, r->done)) )
-      count = emit(t, pulse, g, (int32_t)(g - tick) + t->delay, velocity,
+      count = emit(t, pulse, g - s->origin, (int32_t)(g - tick) + t->delay, velocity,
                    gen_repeat_gate(t, interval >> 8), events, count, max_events);
 
     if( t->repeats != GEN_REPEATS_INF && r->done >= t->repeats ) {
@@ -1218,10 +1228,7 @@ static uint8_t random_division(uint8_t division, int amount, int v, uint32_t sal
 }
 
 /* active lanes, with their value now */
-typedef struct {
-  int16_t amount[GEN_R_COUNT];
-  int16_t value[GEN_R_COUNT];
-} lanes_now_t;
+typedef gen_lanes_now_t lanes_now_t;
 
 static void lanes_read(gen_random_t *r, gen_state_t *s, const gen_track_t *t, uint32_t g,
                        lanes_now_t *ln)
@@ -1350,17 +1357,63 @@ static void random_notes(const gen_track_t *t, const lanes_now_t *ln, uint32_t p
 
 #define MAX_CATCH_UP (16 * GEN_PPQN) /* grid ticks processed in one call at most */
 
-int gen_tick_full(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
-                  gen_state_t *s, uint32_t tick, gen_event_t *events, int max_events)
+/* repeat chains with step locks */
+typedef struct {
+  const gen_track_t *e;
+  gen_random_t *r;
+  const gen_locks_t *l;
+  const lanes_now_t *ln;
+  uint32_t loops, rstep;
+  gen_track_t *lbuf, *rbuf;
+} chain_ctx_t;
+
+static const gen_track_t *chain_params(void *ctx, uint8_t step)
 {
-  gen_track_t buf, rbuf;
-  lanes_now_t ln;
-  const gen_track_t *e = effective(t, c, s, &buf);
+  chain_ctx_t *x = (chain_ctx_t *)ctx;
+  const gen_track_t *t = x->e;
+  if( gen_lock_apply(x->e, x->l, step, x->lbuf) )
+    t = x->lbuf;
+  if( x->r ) {
+    random_track(t, x->ln, x->loops, x->rstep, x->rbuf);
+    t = x->rbuf;
+  }
+  return t;
+}
+
+/* parameters of the current step: cycle, step locks, random */
+static const gen_track_t *step_params(const gen_track_t *e, gen_random_t *r,
+                                      const gen_locks_t *l, gen_state_t *s, uint32_t g,
+                                      lanes_now_t *ln, gen_track_t *lbuf, gen_track_t *rbuf)
+{
+  const gen_track_t *cur = e;
+  if( l && s->pos >= 0 && gen_lock_apply(e, l, (uint8_t)s->pos, lbuf) )
+    cur = lbuf;
+  if( r ) {
+    uint32_t rel = g - s->origin;
+    lanes_read(r, s, cur, rel, ln);
+    random_track(cur, ln, s->loops, rel / rate_ticks(r), rbuf);
+    cur = rbuf;
+  }
+  return cur;
+}
+
+uint32_t gen_rel_tick(const gen_state_t *s, uint32_t tick)
+{
+  return tick - s->origin;
+}
+
+int gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
+                  const gen_locks_t *l, gen_state_t *s, uint32_t tick,
+                  gen_event_t *events, int max_events, gen_work_t *w)
+{
+  const gen_track_t *e = effective(t, c, s, &w->cyc);
   uint32_t target = tick + gen_lookahead(e);
   int count = 0;
 
   if( r && !gen_random_active(r) )
     r = NULL;
+  if( l && l->count == 0 && !memcmp(l->retrig, "\0\0\0\0\0\0\0\0", sizeof(l->retrig)) )
+    l = NULL;
   if( max_events < 0 )
     max_events = 0;
   if( (int32_t)(target - s->grid) > MAX_CATCH_UP )
@@ -1369,48 +1422,66 @@ int gen_tick_full(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
   /* the lookahead may have shrunk: then the grid is ahead and waits */
   while( (int32_t)(target - s->grid) >= 0 ) {
     uint32_t g = s->grid++;
-    const gen_track_t *cur = e;
-    if( r ) {
-      lanes_read(r, s, e, g, &ln);
-      random_track(e, &ln, s->loops, g / rate_ticks(r), &rbuf);
-      cur = &rbuf;
-    }
+    const gen_track_t *cur = step_params(e, r, l, s, g, &w->lanes, &w->lock, &w->rnd);
     if( g % gen_division_ticks(cur) == 0 ) {
       uint32_t loops = s->loops;
       advance(cur, s);
       if( s->loops != loops ) {
         /* the next cycle starts: random may skip or repeat one */
-        if( r && c && ln.amount[GEN_R_CYCLES] ) {
-          int a = ln.amount[GEN_R_CYCLES], v;
-          lanes_read(r, s, e, g, &ln);
-          v = ln.value[GEN_R_CYCLES];
+        if( r && c && w->lanes.amount[GEN_R_CYCLES] ) {
+          int a = w->lanes.amount[GEN_R_CYCLES], v;
+          lanes_read(r, s, e, g - s->origin, &w->lanes);
+          v = w->lanes.value[GEN_R_CYCLES];
           if( chance_hit(v, lane_chance(v, a), s->loops) )
             s->cycle_shift += a < 0 ? -1 : 1;
         }
-        e = effective(t, c, s, &buf);
-        cur = e;
-        if( r ) {
-          lanes_read(r, s, e, g, &ln);
-          random_track(e, &ln, s->loops, g / rate_ticks(r), &rbuf);
-          cur = &rbuf;
-        }
+        e = effective(t, c, s, &w->cyc);
       }
+      /* retrigger: style, phrase, groove and rate lanes start again */
+      if( l && gen_retrig(l, (uint8_t)s->pos) ) {
+        s->pulses = 0;
+        s->origin = g;
+      }
+      cur = step_params(e, r, l, s, g, &w->lanes, &w->lock, &w->rnd);
       if( !(c && gen_cycle_muted(c, gen_cycle_current(c, s))) ) {
         int before = count;
         count = step_tick(cur, s, g, tick, events, count, max_events);
         if( r && count > before )
-          random_notes(cur, &ln, s->pulses, &events[before], count - before);
+          random_notes(cur, &w->lanes, s->pulses, &events[before], count - before);
       }
     }
-    count = repeat_tick(cur, s, g, tick, events, count, max_events);
+    if( l ) {
+      /* each chain with the locks of its step; the buffers of cur are
+       * reused (not needed any more) */
+      chain_ctx_t x;
+      x.e = e;
+      x.r = r;
+      x.l = l;
+      x.ln = &w->lanes;
+      x.loops = s->loops;
+      x.rstep = r ? (g - s->origin) / rate_ticks(r) : 0;
+      x.lbuf = &w->lock;
+      x.rbuf = &w->rnd;
+      count = repeat_tick(cur, s, g, tick, events, count, max_events, chain_params, &x);
+    } else {
+      count = repeat_tick(cur, s, g, tick, events, count, max_events, NULL, NULL);
+    }
   }
   return count;
+}
+
+int gen_tick_full(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
+                  const gen_locks_t *l, gen_state_t *s, uint32_t tick,
+                  gen_event_t *events, int max_events)
+{
+  gen_work_t w;
+  return gen_tick_work(t, c, r, l, s, tick, events, max_events, &w);
 }
 
 int gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
                     uint32_t tick, gen_event_t *events, int max_events)
 {
-  return gen_tick_full(t, c, NULL, s, tick, events, max_events);
+  return gen_tick_full(t, c, NULL, NULL, s, tick, events, max_events);
 }
 
 int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
@@ -1523,7 +1594,15 @@ void gen_param_set(gen_track_t *t, uint8_t id, int value)
   }
 }
 
-/* ---- cycles ---- */
+/* ---- override lists (cycles, step locks) ----
+ * entries of 3 bytes: key (cycle slot or step), gen_param_t, value */
+
+typedef struct {
+  uint8_t (*e)[3];
+  uint8_t *count;
+  int max;      /* entries */
+  int keys;     /* valid keys 0..keys-1 */
+} ovl_t;
 
 static int is_pitch_param(uint8_t id)
 {
@@ -1535,6 +1614,217 @@ static int decode(uint8_t id, uint8_t v)
   return (id < GEN_P_PITCH0 && param_info[id].is_signed) ? (int8_t)v : v;
 }
 
+static int ovl_n(const ovl_t *o)
+{
+  return *o->count > o->max ? o->max : *o->count;
+}
+
+static void ovl_sanitize(ovl_t *o, int (*valid)(uint8_t id))
+{
+  int i, out = 0, n = ovl_n(o);
+  for(i = 0; i < n; ++i) {
+    if( o->e[i][0] >= o->keys || o->e[i][1] >= GEN_P_COUNT || (valid && !valid(o->e[i][1])) )
+      continue;
+    if( out != i )
+      memcpy(o->e[out], o->e[i], 3);
+    ++out;
+  }
+  *o->count = (uint8_t)out;
+}
+
+static int ovl_find(const ovl_t *o, uint8_t key, uint8_t id)
+{
+  int i, n = ovl_n(o);
+  for(i = 0; i < n; ++i)
+    if( o->e[i][0] == key && o->e[i][1] == id )
+      return i;
+  return -1;
+}
+
+static int ovl_get(const ovl_t *o, uint8_t key, uint8_t id, int *value)
+{
+  int i = ovl_find(o, key, id);
+  if( i < 0 || id >= GEN_P_COUNT )
+    return 0;
+  *value = decode(id, o->e[i][2]);
+  return 1;
+}
+
+static int ovl_set(ovl_t *o, uint8_t key, uint8_t id, int value)
+{
+  int i, min, max;
+  if( key >= o->keys || id >= GEN_P_COUNT )
+    return -1;
+  gen_param_range(id, &min, &max);
+  if( value < min ) value = min;
+  if( value > max ) value = max;
+  i = ovl_find(o, key, id);
+  if( i < 0 ) {
+    if( ovl_n(o) >= o->max )
+      return -1;
+    i = (*o->count)++;
+    o->e[i][0] = key;
+    o->e[i][1] = id;
+  }
+  o->e[i][2] = (uint8_t)value;
+  return 0;
+}
+
+static void ovl_remove_at(ovl_t *o, int i)
+{
+  int n = ovl_n(o);
+  if( i < 0 || i >= n )
+    return;
+  for(; i < n - 1; ++i)
+    memcpy(o->e[i], o->e[i+1], 3);
+  *o->count = (uint8_t)(n - 1);
+}
+
+static int ovl_count(const ovl_t *o, uint8_t key)
+{
+  int i, k = 0, n = ovl_n(o);
+  for(i = 0; i < n; ++i)
+    k += o->e[i][0] == key;
+  return k;
+}
+
+static void ovl_clear(ovl_t *o, uint8_t key)
+{
+  int i;
+  for(i = ovl_n(o) - 1; i >= 0; --i)
+    if( o->e[i][0] == key )
+      ovl_remove_at(o, i);
+}
+
+static void ovl_clear_param(ovl_t *o, uint8_t id)
+{
+  int i;
+  for(i = ovl_n(o) - 1; i >= 0; --i) {
+    uint8_t e = o->e[i][1];
+    if( e == id || (is_pitch_param(id) && is_pitch_param(e)) )
+      ovl_remove_at(o, i);
+  }
+}
+
+static int ovl_copy(ovl_t *o, uint8_t from, uint8_t to)
+{
+  int i, n;
+  if( from >= o->keys || to >= o->keys )
+    return -1;
+  if( from == to )
+    return 0;
+  if( ovl_n(o) - ovl_count(o, to) + ovl_count(o, from) > o->max )
+    return -1;
+  ovl_clear(o, to);
+  n = ovl_n(o);
+  for(i = 0; i < n; ++i)
+    if( o->e[i][0] == from ) {
+      int k = (*o->count)++;
+      o->e[k][0] = to;
+      o->e[k][1] = o->e[i][1];
+      o->e[k][2] = o->e[i][2];
+    }
+  return 0;
+}
+
+static int ovl_apply(const ovl_t *o, const gen_track_t *t, uint8_t key, gen_track_t *out)
+{
+  int i, any = 0, n = ovl_n(o);
+
+  for(i = 0; i < n; ++i) {
+    uint8_t id = o->e[i][1];
+    if( o->e[i][0] != key || id >= GEN_P_COUNT )
+      continue;
+    if( !any ) {
+      *out = *t;
+      any = 1;
+    }
+    gen_param_set(out, id, decode(id, o->e[i][2]));
+  }
+  if( !any ) {
+    *out = *t;
+    return 0;
+  }
+  gen_track_sanitize(out);
+  return 1;
+}
+
+static int pitches_equal(const gen_track_t *a, const gen_track_t *b)
+{
+  return a->num_pitches == b->num_pitches &&
+    memcmp(a->pitches, b->pitches, sizeof(a->pitches)) == 0;
+}
+
+/* valid: NULL or the parameters that may be stored; others are skipped
+ * (return value -2 if one of them changed) */
+static int ovl_store(ovl_t *o, uint8_t key, const gen_track_t *t, const gen_track_t *before,
+                     const gen_track_t *after, int (*valid)(uint8_t id))
+{
+  uint8_t id;
+  int err = 0;
+
+  for(id = 0; id < GEN_P_NUM_PITCHES; ++id) {
+    int v = gen_param_get(after, id);
+    if( v == gen_param_get(before, id) )
+      continue;
+    if( valid && !valid(id) ) {
+      if( !err ) err = -2;
+      continue;
+    }
+    if( v == gen_param_get(t, id) )
+      ovl_remove_at(o, ovl_find(o, key, id));
+    else if( ovl_set(o, key, id, v) < 0 )
+      err = -1;
+  }
+
+  if( !pitches_equal(before, after) ) {
+    if( valid && !valid(GEN_P_NUM_PITCHES) ) {
+      if( !err ) err = -2;
+    } else if( pitches_equal(after, t) ) {
+      for(id = GEN_P_NUM_PITCHES; id < GEN_P_COUNT; ++id)
+        ovl_remove_at(o, ovl_find(o, key, id));
+    } else {
+      for(id = GEN_P_NUM_PITCHES; id < GEN_P_COUNT; ++id)
+        if( ovl_set(o, key, id, gen_param_get(after, id)) < 0 )
+          err = -1;
+    }
+  }
+  return err;
+}
+
+static void ovl_follow(ovl_t *o, const gen_track_t *before, const gen_track_t *after)
+{
+  int i, n = ovl_n(o);
+
+  for(i = 0; i < n; ++i) {
+    uint8_t id = o->e[i][1];
+    int old, now, v, min, max;
+    if( id >= GEN_P_NUM_PITCHES )
+      continue; /* pitch menu overrides stay */
+    old = gen_param_get(before, id);
+    now = gen_param_get(after, id);
+    if( old == now )
+      continue;
+    v = decode(id, o->e[i][2]);
+    if( id == GEN_P_FLAGS ) {
+      int changed = old ^ now;  /* toggled bits follow */
+      v = (v & ~changed) | (now & changed);
+    } else {
+      v += now - old;
+    }
+    gen_param_range(id, &min, &max);
+    if( v < min ) v = min;
+    if( v > max ) v = max;
+    o->e[i][2] = (uint8_t)v;
+  }
+}
+
+/* ---- cycles ---- */
+
+#define CYC(c) ovl_t o = { (c)->edit, &(c)->count, GEN_MAX_CYCLE_EDITS, GEN_MAX_CYCLES }
+#define CYC_C(c) ovl_t o = { (uint8_t (*)[3])(uintptr_t)(c)->edit, (uint8_t *)(uintptr_t)&(c)->count, \
+                             GEN_MAX_CYCLE_EDITS, GEN_MAX_CYCLES }
+
 void gen_cycles_init(gen_cycles_t *c)
 {
   memset(c, 0, sizeof(*c));
@@ -1544,22 +1834,13 @@ void gen_cycles_init(gen_cycles_t *c)
 
 void gen_cycles_sanitize(gen_cycles_t *c)
 {
-  int i, out = 0;
+  CYC(c);
   if( c->version != GEN_CYCLES_VERSION ) {
     gen_cycles_init(c);
     return;
   }
   c->num_cycles = clamp_u8(c->num_cycles, 1, GEN_MAX_CYCLES);
-  if( c->count > GEN_MAX_CYCLE_EDITS )
-    c->count = GEN_MAX_CYCLE_EDITS;
-  for(i = 0; i < c->count; ++i) {
-    if( c->edit[i][0] >= GEN_MAX_CYCLES || c->edit[i][1] >= GEN_P_COUNT )
-      continue;
-    if( out != i )
-      memcpy(c->edit[out], c->edit[i], 3);
-    ++out;
-  }
-  c->count = (uint8_t)out;
+  ovl_sanitize(&o, NULL);
 }
 
 uint8_t gen_cycle_current(const gen_cycles_t *c, const gen_state_t *s)
@@ -1584,195 +1865,181 @@ void gen_cycle_mute(gen_cycles_t *c, uint8_t slot, int mute)
     c->mute[slot / 8] = (uint8_t)(c->mute[slot / 8] & ~(1u << (slot % 8)));
 }
 
-static int find(const gen_cycles_t *c, uint8_t slot, uint8_t id)
-{
-  int i, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
-  for(i = 0; i < n; ++i)
-    if( c->edit[i][0] == slot && c->edit[i][1] == id )
-      return i;
-  return -1;
-}
-
 int gen_cycle_get(const gen_cycles_t *c, uint8_t slot, uint8_t id, int *value)
 {
-  int i = find(c, slot, id);
-  if( i < 0 || id >= GEN_P_COUNT )
-    return 0;
-  *value = decode(id, c->edit[i][2]);
-  return 1;
+  CYC_C(c);
+  return ovl_get(&o, slot, id, value);
 }
 
 int gen_cycle_set(gen_cycles_t *c, uint8_t slot, uint8_t id, int value)
 {
-  int i, min, max;
-  if( slot >= GEN_MAX_CYCLES || id >= GEN_P_COUNT )
-    return -1;
-  gen_param_range(id, &min, &max);
-  if( value < min ) value = min;
-  if( value > max ) value = max;
-  i = find(c, slot, id);
-  if( i < 0 ) {
-    if( c->count >= GEN_MAX_CYCLE_EDITS )
-      return -1;
-    i = c->count++;
-    c->edit[i][0] = slot;
-    c->edit[i][1] = id;
-  }
-  c->edit[i][2] = (uint8_t)value;
-  return 0;
-}
-
-static void remove_at(gen_cycles_t *c, int i)
-{
-  int n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
-  if( i < 0 || i >= n )
-    return;
-  for(; i < n - 1; ++i)
-    memcpy(c->edit[i], c->edit[i+1], 3);
-  c->count = (uint8_t)(n - 1);
+  CYC(c);
+  return ovl_set(&o, slot, id, value);
 }
 
 void gen_cycle_unset(gen_cycles_t *c, uint8_t slot, uint8_t id)
 {
-  remove_at(c, find(c, slot, id));
+  CYC(c);
+  ovl_remove_at(&o, ovl_find(&o, slot, id));
 }
 
 int gen_cycle_edits(const gen_cycles_t *c, uint8_t slot)
 {
-  int i, k = 0, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
-  for(i = 0; i < n; ++i)
-    k += c->edit[i][0] == slot;
-  return k;
+  CYC_C(c);
+  return ovl_count(&o, slot);
 }
 
 void gen_cycle_clear(gen_cycles_t *c, uint8_t slot)
 {
-  int i;
-  for(i = (int)c->count - 1; i >= 0; --i)
-    if( i < GEN_MAX_CYCLE_EDITS && c->edit[i][0] == slot )
-      remove_at(c, i);
+  CYC(c);
+  ovl_clear(&o, slot);
 }
 
 void gen_cycle_clear_param(gen_cycles_t *c, uint8_t id)
 {
-  int i;
-  for(i = (int)c->count - 1; i >= 0; --i) {
-    uint8_t e;
-    if( i >= GEN_MAX_CYCLE_EDITS )
-      continue;
-    e = c->edit[i][1];
-    if( e == id || (is_pitch_param(id) && is_pitch_param(e)) )
-      remove_at(c, i);
-  }
+  CYC(c);
+  ovl_clear_param(&o, id);
 }
 
 int gen_cycle_copy(gen_cycles_t *c, uint8_t from, uint8_t to)
 {
-  int i, n, src, dst;
-  if( from >= GEN_MAX_CYCLES || to >= GEN_MAX_CYCLES )
-    return -1;
-  if( from == to )
-    return 0;
-  src = gen_cycle_edits(c, from);
-  dst = gen_cycle_edits(c, to);
-  if( c->count - dst + src > GEN_MAX_CYCLE_EDITS )
-    return -1;
-  gen_cycle_clear(c, to);
-  n = c->count;
-  for(i = 0; i < n; ++i)
-    if( c->edit[i][0] == from ) {
-      c->edit[c->count][0] = to;
-      c->edit[c->count][1] = c->edit[i][1];
-      c->edit[c->count][2] = c->edit[i][2];
-      ++c->count;
-    }
-  return 0;
+  CYC(c);
+  return ovl_copy(&o, from, to);
 }
 
 int gen_cycle_apply(const gen_track_t *t, const gen_cycles_t *c, uint8_t slot,
                     gen_track_t *out)
 {
-  int i, any = 0, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
-
-  for(i = 0; i < n; ++i) {
-    uint8_t id = c->edit[i][1];
-    if( c->edit[i][0] != slot || id >= GEN_P_COUNT )
-      continue;
-    if( !any ) {
-      *out = *t;
-      any = 1;
-    }
-    gen_param_set(out, id, decode(id, c->edit[i][2]));
-  }
-  if( !any ) {
-    *out = *t;
-    return 0;
-  }
-  gen_track_sanitize(out);
-  return 1;
-}
-
-static int pitches_equal(const gen_track_t *a, const gen_track_t *b)
-{
-  return a->num_pitches == b->num_pitches &&
-    memcmp(a->pitches, b->pitches, sizeof(a->pitches)) == 0;
+  CYC_C(c);
+  return ovl_apply(&o, t, slot, out);
 }
 
 int gen_cycle_store(gen_cycles_t *c, uint8_t slot, const gen_track_t *t,
                     const gen_track_t *before, const gen_track_t *after)
 {
-  uint8_t id;
-  int err = 0;
-
-  for(id = 0; id < GEN_P_NUM_PITCHES; ++id) {
-    int v = gen_param_get(after, id);
-    if( v == gen_param_get(before, id) )
-      continue;
-    if( v == gen_param_get(t, id) )
-      gen_cycle_unset(c, slot, id);
-    else if( gen_cycle_set(c, slot, id, v) < 0 )
-      err = -1;
-  }
-
-  if( !pitches_equal(before, after) ) {
-    if( pitches_equal(after, t) ) {
-      for(id = GEN_P_NUM_PITCHES; id < GEN_P_COUNT; ++id)
-        gen_cycle_unset(c, slot, id);
-    } else {
-      for(id = GEN_P_NUM_PITCHES; id < GEN_P_COUNT; ++id)
-        if( gen_cycle_set(c, slot, id, gen_param_get(after, id)) < 0 )
-          err = -1;
-    }
-  }
-  return err;
+  CYC(c);
+  return ovl_store(&o, slot, t, before, after, NULL);
 }
 
 void gen_cycles_follow(gen_cycles_t *c, const gen_track_t *before,
                        const gen_track_t *after)
 {
-  int i, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
+  CYC(c);
+  ovl_follow(&o, before, after);
+}
 
-  for(i = 0; i < n; ++i) {
-    uint8_t id = c->edit[i][1];
-    int old, now, v, min, max;
-    if( id >= GEN_P_NUM_PITCHES )
-      continue; /* pitch menu overrides stay */
-    old = gen_param_get(before, id);
-    now = gen_param_get(after, id);
-    if( old == now )
-      continue;
-    v = decode(id, c->edit[i][2]);
-    if( id == GEN_P_FLAGS ) {
-      int changed = old ^ now;  /* toggled bits follow */
-      v = (v & ~changed) | (now & changed);
-    } else {
-      v += now - old;
-    }
-    gen_param_range(id, &min, &max);
-    if( v < min ) v = min;
-    if( v > max ) v = max;
-    c->edit[i][2] = (uint8_t)v;
+/* ---- per-step locks and retrigger ---- */
+
+#define LCK(l) ovl_t o = { (l)->lock, &(l)->count, GEN_MAX_LOCKS, GEN_MAX_STEPS }
+#define LCK_C(l) ovl_t o = { (uint8_t (*)[3])(uintptr_t)(l)->lock, (uint8_t *)(uintptr_t)&(l)->count, \
+                             GEN_MAX_LOCKS, GEN_MAX_STEPS }
+
+int gen_lockable(uint8_t id)
+{
+  switch( id ) {
+  case GEN_P_VELOCITY: case GEN_P_SUSTAIN: case GEN_P_SCALE: case GEN_P_ROOT:
+  case GEN_P_TRANSPOSE: case GEN_P_STYLE: case GEN_P_FLAGS: case GEN_P_VOICING:
+  case GEN_P_REPEATS: case GEN_P_REP_DIVISION: case GEN_P_RAMP: case GEN_P_PACE:
+  case GEN_P_RANGE: case GEN_P_ACCENT: case GEN_P_PROBABILITY:
+    return 1;
+  default:
+    return is_pitch_param(id) && id < GEN_P_COUNT;
   }
+}
+
+void gen_locks_init(gen_locks_t *l)
+{
+  memset(l, 0, sizeof(*l));
+  l->version = GEN_LOCKS_VERSION;
+}
+
+void gen_locks_sanitize(gen_locks_t *l)
+{
+  LCK(l);
+  if( l->version != GEN_LOCKS_VERSION ) {
+    gen_locks_init(l);
+    return;
+  }
+  ovl_sanitize(&o, gen_lockable);
+}
+
+int gen_lock_get(const gen_locks_t *l, uint8_t step, uint8_t id, int *value)
+{
+  LCK_C(l);
+  return ovl_get(&o, step, id, value);
+}
+
+int gen_lock_set(gen_locks_t *l, uint8_t step, uint8_t id, int value)
+{
+  LCK(l);
+  if( !gen_lockable(id) )
+    return -2;
+  return ovl_set(&o, step, id, value);
+}
+
+void gen_lock_unset(gen_locks_t *l, uint8_t step, uint8_t id)
+{
+  LCK(l);
+  ovl_remove_at(&o, ovl_find(&o, step, id));
+}
+
+int gen_lock_count(const gen_locks_t *l, uint8_t step)
+{
+  LCK_C(l);
+  return ovl_count(&o, step);
+}
+
+void gen_lock_clear(gen_locks_t *l, uint8_t step)
+{
+  LCK(l);
+  ovl_clear(&o, step);
+}
+
+void gen_lock_clear_param(gen_locks_t *l, uint8_t id)
+{
+  LCK(l);
+  ovl_clear_param(&o, id);
+}
+
+int gen_lock_copy(gen_locks_t *l, uint8_t from, uint8_t to)
+{
+  LCK(l);
+  return ovl_copy(&o, from, to);
+}
+
+int gen_lock_apply(const gen_track_t *t, const gen_locks_t *l, uint8_t step,
+                   gen_track_t *out)
+{
+  LCK_C(l);
+  return ovl_apply(&o, t, step, out);
+}
+
+int gen_lock_store(gen_locks_t *l, uint8_t step, const gen_track_t *t,
+                   const gen_track_t *before, const gen_track_t *after)
+{
+  LCK(l);
+  return ovl_store(&o, step, t, before, after, gen_lockable);
+}
+
+void gen_locks_follow(gen_locks_t *l, const gen_track_t *before, const gen_track_t *after)
+{
+  LCK(l);
+  ovl_follow(&o, before, after);
+}
+
+int gen_retrig(const gen_locks_t *l, uint8_t step)
+{
+  return step < GEN_MAX_STEPS && ((l->retrig[step / 8] >> (step % 8)) & 1);
+}
+
+void gen_retrig_set(gen_locks_t *l, uint8_t step, int on)
+{
+  if( step >= GEN_MAX_STEPS )
+    return;
+  if( on )
+    l->retrig[step / 8] = (uint8_t)(l->retrig[step / 8] | (1u << (step % 8)));
+  else
+    l->retrig[step / 8] = (uint8_t)(l->retrig[step / 8] & ~(1u << (step % 8)));
 }
 
 /* ---- storage ---- */

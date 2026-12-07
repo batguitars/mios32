@@ -43,6 +43,13 @@ static gen_state_t gen_state[SEQ_CORE_NUM_TRACKS];
 static u32 gen_start_tick[SEQ_CORE_NUM_TRACKS];
 static u32 gen_last_tick[SEQ_CORE_NUM_TRACKS]; // in GEN_PPQN ticks since the start
 
+// scratch memory of SEQ_GEN_Tick(): static instead of on the stack of the
+// MIDI task (2100 bytes on the V4+, SEQ_CORE_Tick() alone takes ~870).
+// Only used by the sequencer task, one track after another.
+static gen_track_t tick_track;
+static gen_event_t tick_events[SEQ_GEN_MAX_EVENTS];
+static gen_work_t tick_work;
+
 
 /////////////////////////////////////////////////////////////////////////////
 // Initialisation
@@ -103,6 +110,7 @@ s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt)
 // the libgen block must end before the cycles, the cycles before the lanes
 typedef char seq_gen_storage_check[(2 + GEN_PACKED_SIZE <= SEQ_GEN_CYCLES_OFFSET &&
 				    SEQ_GEN_CYCLES_OFFSET + 2 + sizeof(gen_cycles_t) <= SEQ_GEN_RANDOM_OFFSET &&
+				    SEQ_GEN_RANDOM_OFFSET + 2 + sizeof(gen_random_t) <= SEQ_GEN_LOCKS_OFFSET &&
 				    SEQ_GEN_STORAGE_SIZE <= sizeof(seq_par_layer_value[0])) ? 1 : -1];
 
 // cycles in the parameter layer memory, NULL if there are none
@@ -196,7 +204,44 @@ s32 SEQ_GEN_RandomPosGet(u8 track, u8 target)
     return 0;
   gen_random_t r;
   SEQ_GEN_RandomGet(track, &r);
-  return gen_random_pos(&r, target, &gen_state[track], gen_last_tick[track]);
+  return gen_random_pos(&r, target, &gen_state[track], SEQ_GEN_TickGet(track));
+}
+
+
+// step locks in the parameter layer memory, NULL if there are none
+static const gen_locks_t *LocksPtr(u8 track)
+{
+  const u8 *mem = (const u8 *)&seq_par_layer_value[track][SEQ_GEN_LOCKS_OFFSET];
+  if( mem[0] != SEQ_GEN_STORAGE_MAGIC0 || mem[1] != SEQ_GEN_LOCKS_MAGIC1 )
+    return NULL;
+  return (const gen_locks_t *)&mem[2]; // only bytes: no alignment needed
+}
+
+s32 SEQ_GEN_LocksGet(u8 track, gen_locks_t *l)
+{
+  const gen_locks_t *p = (track < SEQ_CORE_NUM_TRACKS) ? LocksPtr(track) : NULL;
+  if( !p ) {
+    gen_locks_init(l);
+    return 0;
+  }
+  memcpy(l, p, sizeof(gen_locks_t));
+  gen_locks_sanitize(l);
+  return 1;
+}
+
+s32 SEQ_GEN_LocksSet(u8 track, const gen_locks_t *l)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+
+  u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_LOCKS_OFFSET];
+  MIOS32_IRQ_Disable();
+  mem[0] = SEQ_GEN_STORAGE_MAGIC0;
+  mem[1] = SEQ_GEN_LOCKS_MAGIC1;
+  memcpy(&mem[2], l, sizeof(gen_locks_t));
+  MIOS32_IRQ_Enable();
+
+  return 0; // no error
 }
 
 
@@ -220,12 +265,13 @@ u32 SEQ_GEN_PulseCountGet(u8 track)
 }
 
 
-// generator tick (GEN_PPQN) played last, e.g. for the phrase position
+// generator tick (GEN_PPQN) played last, relative to the last retrigger
+// step, e.g. for the phrase position
 u32 SEQ_GEN_TickGet(u8 track)
 {
   if( track >= SEQ_CORE_NUM_TRACKS )
     return 0;
-  return gen_last_tick[track];
+  return gen_rel_tick(&gen_state[track], gen_last_tick[track]);
 }
 
 // stops the running repeats of a track (UI task)
@@ -266,14 +312,14 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
   if( rel_tick % TICKS_PER_GEN_TICK )
     return 0;
 
-  gen_track_t gt;
-  SEQ_GEN_TrackGet(track, &gt);
+  gen_track_t *gt = &tick_track;
+  SEQ_GEN_TrackGet(track, gt);
 
-  gen_event_t events[SEQ_GEN_MAX_EVENTS];
+  gen_event_t *events = tick_events;
   s16 prev_pos = s->pos;
   gen_last_tick[track] = rel_tick / TICKS_PER_GEN_TICK;
-  int num_events = gen_tick_full(&gt, CyclesPtr(track), RandomPtr(track), s, gen_last_tick[track],
-				 events, SEQ_GEN_MAX_EVENTS);
+  int num_events = gen_tick_work(gt, CyclesPtr(track), RandomPtr(track), LocksPtr(track), s,
+				 gen_last_tick[track], events, SEQ_GEN_MAX_EVENTS, &tick_work);
 
   if( s->pos != prev_pos ) {
     t->step = (u8)s->pos; // for the UI (step LEDs, track position)

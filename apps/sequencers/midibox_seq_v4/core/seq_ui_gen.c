@@ -4,9 +4,14 @@
  *
  * Eight views, SELECT switches to the next one:
  *
- * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
- *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
- *   current step view, the GP LEDs show the pulses and the playhead.
+ * Rhythm: GP encoders 1-8 edit the rhythm parameters of all selected Gen
+ *   tracks, GP encoder 9 selects what the GP buttons do with the 16 steps
+ *   of the current step view: Pulse (toggle pulses; LEDs: pulses and
+ *   playhead), Lock (select the step to edit; LEDs: steps with locks),
+ *   Retrig (toggle retrigger steps) or Clear (remove the locks of a step).
+ *   While a step is edited all views show and change its locked
+ *   parameters ("StN" instead of "Trk."); the step view shows 'L' on steps
+ *   with locks and 'R' on retrigger steps.
  *
  * Pitch: GP encoders 1-7 edit scale, root, transpose, harmony, the keyboard
  *   octave and the keyboard mode. GP buttons 1-12 are a one-octave keyboard:
@@ -93,7 +98,13 @@
 #define ITEM_FREE_DIV      5
 #define ITEM_VELOCITY      6
 #define ITEM_SUSTAIN       7
-#define ITEM_TRANSPOSE     8
+#define ITEM_STEP_MODE     8
+
+#define STEP_PULSE         0
+#define STEP_LOCK          1
+#define STEP_RETRIG        2
+#define STEP_CLEAR         3
+#define NUM_STEP_MODES     4
 
 // pitch view (ITEM_GXTY is item 0 as well)
 #define NUM_PITCH_ITEMS    7
@@ -186,6 +197,10 @@ static s8 edit_cycle = -1;       // cycle slot edited, -1: changes go to all cyc
 static u8 cycle_action = ACTION_EDIT;
 static s8 copy_source = -1;      // ACTION_COPY: source slot chosen
 static u8 random_target = GEN_R_PITCH; // lane shown in the random view
+static u8 step_mode = STEP_PULSE; // what the GP buttons do in the rhythm view
+static s8 edit_step = -1;        // step edited (locks), -1: none
+
+static const char step_mode_names[NUM_STEP_MODES][6] = { "Pulse", " Lock", "Retr.", "Clear" };
 
 static const char action_names[NUM_ACTIONS][6] = { "Edit ", "Mute ", "Clear", "Copy " };
 
@@ -251,9 +266,6 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
       break;
     case ITEM_SUSTAIN:
       gt->sustain = IncValue(gt->sustain, 0, GEN_SUSTAIN_MAX, incrementer, 0);
-      break;
-    case ITEM_TRANSPOSE:
-      gt->transpose = IncValue(gt->transpose, -GEN_TRANSPOSE_MAX, GEN_TRANSPOSE_MAX, incrementer, 0);
       break;
     default:
       return 0;
@@ -370,7 +382,12 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
 static void ShownTrackGet(u8 track, gen_track_t *gt)
 {
   SEQ_GEN_TrackGet(track, gt);
-  if( edit_cycle >= 0 ) {
+  if( edit_step >= 0 ) {
+    gen_locks_t l;
+    gen_track_t base = *gt;
+    SEQ_GEN_LocksGet(track, &l);
+    gen_lock_apply(&base, &l, (u8)edit_step, gt);
+  } else if( edit_cycle >= 0 ) {
     gen_cycles_t c;
     gen_track_t base = *gt;
     SEQ_GEN_CyclesGet(track, &c);
@@ -378,9 +395,10 @@ static void ShownTrackGet(u8 track, gen_track_t *gt)
   }
 }
 
-// applies an edit function to a Gen track: in cycle edit to the parameters
-// of the edited slot (stored as overrides), else to the track (its cycle
-// overrides follow relatively). Returns 1 if something changed.
+// applies an edit function to a Gen track: in step edit to the locks of the
+// edited step, in cycle edit to the parameters of the edited slot (stored
+// as overrides), else to the track (its cycle overrides and step locks
+// follow relatively). Returns 1 if something changed.
 typedef s32 (*edit_fn_t)(gen_track_t *gt, s32 arg);
 
 static s32 EditTrack(u8 track, edit_fn_t fn, s32 arg)
@@ -388,8 +406,25 @@ static s32 EditTrack(u8 track, edit_fn_t fn, s32 arg)
   gen_track_t base;
   gen_cycles_t c;
   SEQ_GEN_TrackGet(track, &base);
-  SEQ_GEN_CyclesGet(track, &c);
 
+  if( edit_step >= 0 ) {
+    gen_locks_t l;
+    gen_track_t before, after;
+    SEQ_GEN_LocksGet(track, &l);
+    gen_lock_apply(&base, &l, (u8)edit_step, &before);
+    after = before;
+    if( !fn(&after, arg) )
+      return 0;
+    s32 status = gen_lock_store(&l, (u8)edit_step, &base, &before, &after);
+    if( status == -2 )
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Step lock:", "not for this value");
+    else if( status < 0 )
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Step locks:", "memory full!");
+    SEQ_GEN_LocksSet(track, &l);
+    return status == -2 ? 0 : 1;
+  }
+
+  SEQ_GEN_CyclesGet(track, &c);
   if( edit_cycle >= 0 ) {
     gen_track_t before, after;
     gen_cycle_apply(&base, &c, (u8)edit_cycle, &before);
@@ -401,11 +436,16 @@ static s32 EditTrack(u8 track, edit_fn_t fn, s32 arg)
     SEQ_GEN_CyclesSet(track, &c);
   } else {
     gen_track_t before = base;
+    gen_locks_t l;
     if( !fn(&base, arg) )
       return 0;
     gen_cycles_follow(&c, &before, &base);
+    SEQ_GEN_LocksGet(track, &l);
+    gen_locks_follow(&l, &before, &base);
     SEQ_GEN_TrackSet(track, &base);
     SEQ_GEN_CyclesSet(track, &c);
+    if( l.count )
+      SEQ_GEN_LocksSet(track, &l);
   }
   return 1;
 }
@@ -506,11 +546,24 @@ static s32 LED_Handler(u16 *gp_leds)
   u16 offset = ViewOffset();
   u16 leds = 0;
   int i;
+  gen_locks_t l;
+  SEQ_GEN_LocksGet(visible_track, &l);
   for(i=0; i<16; ++i) {
     u16 step = offset + i;
-    if( step < gt.steps && gen_is_pulse(&gt, (u8)step) )
+    if( step >= gt.steps )
+      continue;
+    u8 on;
+    if( step_mode == STEP_RETRIG )
+      on = gen_retrig(&l, (u8)step);
+    else if( step_mode != STEP_PULSE )
+      on = gen_lock_count(&l, (u8)step) > 0;
+    else
+      on = gen_is_pulse(&gt, (u8)step);
+    if( on )
       leds |= (1 << i);
   }
+  if( edit_step >= offset && edit_step < offset + 16 && ui_cursor_flash )
+    leds ^= 1 << (edit_step - offset);
 
   // playhead: invert its LED
   s32 played = SEQ_GEN_PlayedStepGet(visible_track);
@@ -572,6 +625,7 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
       return changed;
     case ITEM_C_EDIT:
       edit_cycle = IncValue(edit_cycle, -1, GEN_MAX_CYCLES - 1, incrementer, 0);
+      edit_step = -1; // one edit mode at a time
       return 1;
     case ITEM_C_ACTION:
       cycle_action = IncValue(cycle_action, 0, NUM_ACTIONS - 1, incrementer, 0);
@@ -579,6 +633,12 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
       return 1;
     }
     return 0;
+  }
+
+  // rhythm view: what the GP buttons do
+  if( view == VIEW_RHYTHM && ui_selected_item == ITEM_STEP_MODE ) {
+    step_mode = IncValue(step_mode, 0, NUM_STEP_MODES - 1, incrementer, 0);
+    return 1;
   }
 
   // random view: lane selection, lane and track settings of all selected tracks
@@ -681,6 +741,7 @@ static s32 CycleButton(u8 slot)
   switch( cycle_action ) {
   case ACTION_EDIT:
     edit_cycle = (edit_cycle == slot) ? -1 : (s8)slot;
+    edit_step = -1; // one edit mode at a time
     return 1;
 
   case ACTION_COPY:
@@ -762,14 +823,34 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     }
 
     // toggle the pulse on this step of the visible track
-    // manual pulses are the same in all cycles: toggled on the shown
-    // parameters, stored in the track
     gen_track_t gt, base;
     ShownTrackGet(visible_track, &gt);
     u16 step = ViewOffset() + (u16)button;
     if( step >= gt.steps )
       return 0; // beyond the last step
 
+    if( step_mode != STEP_PULSE ) {
+      gen_locks_t l;
+      switch( step_mode ) {
+      case STEP_LOCK:
+	edit_step = (edit_step == step) ? -1 : (s8)step;
+	edit_cycle = -1; // one edit mode at a time
+	return 1;
+      case STEP_RETRIG:
+	SEQ_GEN_LocksGet(visible_track, &l);
+	gen_retrig_set(&l, (u8)step, !gen_retrig(&l, (u8)step));
+	SEQ_GEN_LocksSet(visible_track, &l);
+	return 1;
+      default: // STEP_CLEAR
+	SEQ_GEN_LocksGet(visible_track, &l);
+	gen_lock_clear(&l, (u8)step);
+	SEQ_GEN_LocksSet(visible_track, &l);
+	return 1;
+      }
+    }
+
+    // manual pulses are the same in all cycles and steps: toggled on the
+    // shown parameters, stored in the track
     gen_toggle_step(&gt, (u8)step);
     SEQ_GEN_TrackGet(visible_track, &base);
     base.add_mask = gt.add_mask;
@@ -859,12 +940,12 @@ static void LCD_Rhythm(u8 visible_track, const gen_track_t *gt)
   // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
   // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
   // <--------------------------------------><-------------------------------------->
-  // Trk. Stps Puls Rot. Div. Free Vel. Sus. Trns.      v                         1
-  // G1T1   16    5    0 1/16  ---  100  50%   +2  * - - - * - - * - - * - - * - -
+  // Trk. Stps Puls Rot. Div. Free Vel. Sus. Btn.      v                         1
+  // G1T1   16    5    0 1/16  ---  100  50% Pulse * - - - * L - * - - R - - * - -
 
   SEQ_LCD_CursorSet(0, 0);
   SEQ_LCD_PrintString("Trk. Stps Puls Rot. Div. Free Vel. Sus. ");
-  SEQ_LCD_PrintString("Trns.");
+  SEQ_LCD_PrintString("Btn. ");
   SEQ_LCD_PrintSpaces(STEP_VIEW_X - 45);
   PrintPlayhead(visible_track, gt);
   SEQ_LCD_PrintFormattedString("%d ", (ui_selected_step_view + 1) % 10); // step view
@@ -909,21 +990,28 @@ static void LCD_Rhythm(u8 visible_track, const gen_track_t *gt)
   else
     SEQ_LCD_PrintFormattedString("%3d%% ", gt->sustain);
 
-  if( Flash(ITEM_TRANSPOSE) )
+  if( Flash(ITEM_STEP_MODE) )
     SEQ_LCD_PrintSpaces(5);
   else
-    PrintSigned(gt->transpose);
+    SEQ_LCD_PrintString(step_mode_names[step_mode]);
 
-  // step view: '*' Euclidean pulse, '+' manual pulse, '-' step without pulse
+  // step view: '*' Euclidean pulse, '+' manual pulse, '-' step without
+  // pulse, 'L' step with locks, 'R' retrigger step
   SEQ_LCD_PrintSpaces(STEP_VIEW_X - 45);
   {
     u16 offset = ViewOffset();
     int i;
+    gen_locks_t l;
+    SEQ_GEN_LocksGet(visible_track, &l);
     for(i=0; i<16; ++i) {
       u16 step = offset + i;
       char c = ' ';
       if( step < gt->steps ) {
-	if( gen_is_euclid_pulse(gt, (u8)step) )
+	if( gen_retrig(&l, (u8)step) )
+	  c = 'R';
+	else if( gen_lock_count(&l, (u8)step) )
+	  c = 'L';
+	else if( gen_is_euclid_pulse(gt, (u8)step) )
 	  c = '*';
 	else if( gen_is_manual_pulse(gt, (u8)step) )
 	  c = '+';
@@ -1463,8 +1551,11 @@ static s32 LCD_Handler(u8 high_prio)
   else
     LCD_Rhythm(visible_track, &gt);
 
-  // cycle edit: the edited slot instead of "Trk."
-  if( edit_cycle >= 0 ) {
+  // cycle or step edit: the edited slot or step instead of "Trk."
+  if( edit_step >= 0 ) {
+    SEQ_LCD_CursorSet(0, 0);
+    SEQ_LCD_PrintFormattedString("St%-2d ", edit_step + 1);
+  } else if( edit_cycle >= 0 ) {
     SEQ_LCD_CursorSet(0, 0);
     SEQ_LCD_PrintFormattedString("Cy%-2d ", edit_cycle + 1);
   }
