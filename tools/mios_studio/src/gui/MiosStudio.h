@@ -87,6 +87,9 @@ public:
     void setMidiOutput(const String &port);
     String getMidiOutput(void);
 
+    // port which should be (re)opened once it becomes available
+    void setWantedMidiPort(bool inPort, const String &port);
+
     StringArray getMenuBarNames();
     PopupMenu getMenuForIndex(int topLevelMenuIndex, const String& menuName);
     void menuItemSelected(int menuItemID, int topLevelMenuIndex);
@@ -170,6 +173,18 @@ protected:
     Array<uint8> sysexReceiveBuffer;
 
     int initialMidiScanCounter;
+
+    // MIDI device hotplug handling: the ports selected by the user are remembered by name, and
+    // reopened when they reappear (e.g. after a USB MIDI device has been re-enumerated)
+    MidiDeviceListConnection midiDeviceListConnection;
+    String wantedMidiIn;    // name of the selected MIDI IN port, may currently be unavailable
+    String wantedMidiOut;   // name of the selected MIDI OUT port, may currently be unavailable
+    String openedMidiInId;  // identifier of the opened MIDI IN port, empty if none is open
+    String openedMidiOutId; // identifier of the opened MIDI OUT port, empty if none is open
+
+    void openMidiInput(void);
+    void openMidiOutput(void);
+    void midiDeviceListChanged(void);
 
     // the command manager object used to dispatch command events
     ApplicationCommandManager* commandManager;

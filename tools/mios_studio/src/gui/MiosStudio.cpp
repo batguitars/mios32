@@ -293,6 +293,9 @@ MiosStudio::MiosStudio()
 
     Timer::startTimer(1);
 
+    // reopen the selected MIDI ports whenever they reappear
+    midiDeviceListConnection = MidiDeviceListConnection::make([this] { midiDeviceListChanged(); });
+
     setSize(guiWidth, guiHeight);
 }
 
@@ -314,6 +317,8 @@ MiosStudio::~MiosStudio()
         deleteAndZero(sysexLibrarianWindow);
     if( miosFileBrowserWindow )
         deleteAndZero(miosFileBrowserWindow);
+
+    midiDeviceListConnection.reset();
 
     // try: avoid crash under Windows by disabling all MIDI INs/OUTs
     closeMidiPorts();
@@ -478,11 +483,111 @@ void MiosStudio::sendMidiMessage(MidiMessage &message)
 //==============================================================================
 void MiosStudio::closeMidiPorts(void)
 {
-    const StringArray allMidiIns(MidiInput::getDevices());
-    for (int i = allMidiIns.size(); --i >= 0;)
-        audioDeviceManager.setMidiInputEnabled(allMidiIns[i], false);
+    // also covers an opened port whose device has disappeared meanwhile
+    if( openedMidiInId.isNotEmpty() )
+        audioDeviceManager.setMidiInputDeviceEnabled(openedMidiInId, false);
+    openedMidiInId = String();
 
-    audioDeviceManager.setDefaultMidiOutput(String());
+    for(const auto& device : MidiInput::getAvailableDevices())
+        audioDeviceManager.setMidiInputDeviceEnabled(device.identifier, false);
+
+    audioDeviceManager.setDefaultMidiOutputDevice(String());
+    openedMidiOutId = String();
+}
+
+
+//==============================================================================
+static String findMidiDeviceIdentifier(const Array<MidiDeviceInfo>& devices, const String& name)
+{
+    if( name.isNotEmpty() ) {
+        for(const auto& device : devices)
+            if( device.name == name )
+                return device.identifier;
+    }
+
+    return String();
+}
+
+// (re)opens wantedMidiIn
+void MiosStudio::openMidiInput(void)
+{
+    // Always close the previously opened port first: a re-enumerated USB device can come
+    // back with the same identifier, but the connection to the old one is gone. JUCE doesn't
+    // notice this, and would keep the dead port if it's just enabled again.
+    if( openedMidiInId.isNotEmpty() )
+        audioDeviceManager.setMidiInputDeviceEnabled(openedMidiInId, false);
+    openedMidiInId = String();
+
+    const String identifier(findMidiDeviceIdentifier(MidiInput::getAvailableDevices(), wantedMidiIn));
+    if( identifier.isNotEmpty() ) {
+        audioDeviceManager.setMidiInputDeviceEnabled(identifier, true);
+        if( audioDeviceManager.isMidiInputDeviceEnabled(identifier) )
+            openedMidiInId = identifier;
+    }
+}
+
+// (re)opens wantedMidiOut
+void MiosStudio::openMidiOutput(void)
+{
+    // close the previously opened port first, see openMidiInput()
+    audioDeviceManager.setDefaultMidiOutputDevice(String());
+    openedMidiOutId = String();
+
+    const String identifier(findMidiDeviceIdentifier(MidiOutput::getAvailableDevices(), wantedMidiOut));
+    if( identifier.isNotEmpty() ) {
+        audioDeviceManager.setDefaultMidiOutputDevice(identifier);
+        if( audioDeviceManager.getDefaultMidiOutput() )
+            openedMidiOutId = identifier;
+    }
+}
+
+void MiosStudio::setWantedMidiPort(bool inPort, const String &port)
+{
+    if( inPort )
+        wantedMidiIn = port;
+    else
+        wantedMidiOut = port;
+}
+
+// called from the message thread whenever MIDI devices or ports appear or disappear
+void MiosStudio::midiDeviceListChanged(void)
+{
+    // a running (re)scan will pick up the current devices anyway
+    if( initialMidiScanCounter )
+        return;
+
+    const String inIdentifier(findMidiDeviceIdentifier(MidiInput::getAvailableDevices(), wantedMidiIn));
+    const String outIdentifier(findMidiDeviceIdentifier(MidiOutput::getAvailableDevices(), wantedMidiOut));
+    const bool inChanged = inIdentifier != openedMidiInId;
+    const bool outChanged = outIdentifier != openedMidiOutId;
+
+    // stop an ongoing query or upload before its MIDI OUT port is replaced
+    if( inChanged || outChanged )
+        uploadHandler->finish();
+
+    String inMessage;
+    if( inChanged ) {
+        openMidiInput();
+        inMessage = openedMidiInId.isNotEmpty()
+            ? (String("Reconnected to MIDI IN port '") + wantedMidiIn + String("'"))
+            : (String("MIDI IN port '") + wantedMidiIn + String("' disappeared - waiting for it to come back..."));
+    }
+
+    String outMessage;
+    if( outChanged ) {
+        openMidiOutput();
+        outMessage = openedMidiOutId.isNotEmpty()
+            ? (String("Reconnected to MIDI OUT port '") + wantedMidiOut + String("'"))
+            : (String("MIDI OUT port '") + wantedMidiOut + String("' disappeared - waiting for it to come back..."));
+    }
+
+    // keep the port selectors up to date, even if other devices have changed
+    midiInMonitor->updatePortList(wantedMidiIn, inMessage);
+    midiOutMonitor->updatePortList(wantedMidiOut, outMessage);
+
+    // reset upload window and query the core again
+    if( (inChanged || outChanged) && uploadWindow )
+        uploadWindow->midiPortChanged();
 }
 
 
@@ -682,11 +787,8 @@ void MiosStudio::timerCallback()
 //==============================================================================
 void MiosStudio::setMidiInput(const String &port)
 {
-    const StringArray allMidiIns(MidiInput::getDevices());
-    for (int i = allMidiIns.size(); --i >= 0;) {
-        bool enabled = allMidiIns[i] == port;
-        audioDeviceManager.setMidiInputEnabled(allMidiIns[i], enabled);
-    }
+    wantedMidiIn = port;
+    openMidiInput();
 
     // propagate port change
     if( uploadWindow && initialMidiScanCounter == 0 && port != String() )
@@ -709,7 +811,8 @@ String MiosStudio::getMidiInput(void)
 
 void MiosStudio::setMidiOutput(const String &port)
 {
-    audioDeviceManager.setDefaultMidiOutput(port);
+    wantedMidiOut = port;
+    openMidiOutput();
 
     // propagate port change
     if( uploadWindow && initialMidiScanCounter == 0 && port != String() )

@@ -101,16 +101,16 @@ void MidiMonitor::scanMidiDevices(const String& searchPort)
                 monitorLogBox->addEntry(Colours::blue, msg);
             }
         }
-
-        if( inPort )
-            miosStudio->audioDeviceManager.setMidiInputEnabled(midiPorts[i], enabled);
-        else if( enabled )
-            miosStudio->audioDeviceManager.setDefaultMidiOutput(midiPorts[i]);
     }
     midiPortSelector->setSelectedId(current, true);
     midiPortSelector->setEnabled(true);
 
-    if( current == -1 ) {
+    if( current != -1 ) {
+        if( inPort )
+            miosStudio->setMidiInput(midiPorts[current-1]);
+        else
+            miosStudio->setMidiOutput(midiPorts[current-1]);
+    } else {
         if( inPort ) {
             miosStudio->setMidiInput(String());
 
@@ -132,9 +132,48 @@ void MidiMonitor::scanMidiDevices(const String& searchPort)
                                             String());
             }
         }
+
+        // the previously used port will be opened once it becomes available
+        if( !searchPort.length() && selectedPort.length() ) {
+            miosStudio->setWantedMidiPort(inPort, selectedPort);
+            updatePortList(selectedPort,
+                           String(inPort ? "MIDI IN" : "MIDI OUT") + String(" port '") + selectedPort +
+                           String("' not available - waiting for it..."));
+        }
     }
 
     monitorLogBox->addEntry(Colours::grey, T("MIDI Monitor ready."));
+}
+
+//==============================================================================
+// Updates the port selector after MIDI devices have appeared or disappeared,
+// doesn't open or close any port
+void MidiMonitor::updatePortList(const String& wantedPort, const String& logMessage)
+{
+    const StringArray midiPorts(inPort ? MidiInput::getDevices() : MidiOutput::getDevices());
+
+    midiPortSelector->clear(dontSendNotification);
+    midiPortSelector->addItem(TRANS("<< none >>"), -1);
+    midiPortSelector->addSeparator();
+
+    int current = -1;
+    for(int i=0; i<midiPorts.size(); ++i) {
+        midiPortSelector->addItem(midiPorts[i], i+1);
+        if( current < 0 && wantedPort.length() && midiPorts[i] == wantedPort )
+            current = i + 1;
+    }
+
+    // keep showing the selected port while it's unavailable
+    if( current < 0 && wantedPort.length() ) {
+        current = unavailablePortItemId;
+        midiPortSelector->addItem(wantedPort + T(" (not available)"), current);
+        midiPortSelector->setItemEnabled(current, false);
+    }
+
+    midiPortSelector->setSelectedId(current, dontSendNotification);
+
+    if( logMessage.length() )
+        monitorLogBox->addEntry(Colours::red, logMessage);
 }
 
 //==============================================================================
@@ -155,6 +194,11 @@ void MidiMonitor::resized()
 void MidiMonitor::comboBoxChanged (ComboBox* comboBoxThatHasChanged)
 {
     if( comboBoxThatHasChanged == midiPortSelector ) {
+        // this entry only shows the selected port while it's unavailable
+        // (the notification can arrive asynchronously after updatePortList())
+        if( midiPortSelector->getSelectedId() == unavailablePortItemId )
+            return;
+
         String portName = midiPortSelector->getText();
         if( portName == T("<< none >>") )
             portName = String();
