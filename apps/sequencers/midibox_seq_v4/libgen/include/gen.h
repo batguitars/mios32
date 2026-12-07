@@ -68,6 +68,26 @@ typedef enum {
 #define GEN_PHRASE_BARS_MAX 64
 #define GEN_PHRASE_RES      4096  /* phrase position resolution */
 
+/* Groove: velocity accents, micro timing, delay, probability */
+typedef enum {
+  GEN_GROOVE_BEAT = 0,   /* per-step velocity profiles over 16 steps (our own) */
+  GEN_GROOVE_FUNK,
+  GEN_GROOVE_CLAVE,
+  GEN_GROOVE_SHUFFLE,
+  GEN_GROOVE_SAW,        /* wave shapes over 1..64 bars */
+  GEN_GROOVE_TRI,
+  GEN_GROOVE_SINE,
+  GEN_GROOVE_PULSE,
+  GEN_GROOVE_COUNT
+} gen_groove_t;
+
+#define GEN_ACCENT_MAX      100   /* +/-%: velocity variation by the groove */
+#define GEN_TIMING_MAX      100   /* +/-%: every 2nd subdivision up to half of it later/earlier */
+#define GEN_TIMING_MULT_MAX 2     /* subdivision = division x1, x2, x4 */
+#define GEN_DELAY_MAX       96    /* +/- ticks: whole track up to 1/4 later/earlier */
+#define GEN_PROB_MAX        100   /* -: pulses + their repeats silent, +: single notes */
+#define GEN_GROOVE_BARS_MAX 64
+
 /* Note repeater */
 #define GEN_REPEATS_MAX     48
 #define GEN_REPEATS_INF     (GEN_REPEATS_MAX + 1)  /* repeat until the next pulse */
@@ -144,6 +164,16 @@ typedef struct {
   uint8_t  phrase;                     /* gen_phrase_t */
   int8_t   range;                      /* +/-GEN_RANGE_MAX, 0 = off */
   uint8_t  phrase_bars;                /* 1..GEN_PHRASE_BARS_MAX (4/4 bars) */
+
+  /* groove */
+  uint8_t  groove;                     /* gen_groove_t */
+  int8_t   accent;                     /* +/-GEN_ACCENT_MAX, 0 = off */
+  uint8_t  groove_bars;                /* 1..GEN_GROOVE_BARS_MAX, wave shapes */
+  int8_t   timing;                     /* +/-GEN_TIMING_MAX */
+  uint8_t  timing_mult;                /* 0..GEN_TIMING_MULT_MAX: x1, x2, x4 */
+  int8_t   delay;                      /* +/-GEN_DELAY_MAX ticks */
+  int8_t   probability;                /* +/-GEN_PROB_MAX */
+  uint8_t  prob_phase;                 /* selects which notes are silenced */
 } gen_track_t;
 
 /* One chain of repeats after a pulse. */
@@ -153,6 +183,8 @@ typedef struct {
   uint32_t next;       /* tick of the next repeat */
   uint32_t interval;   /* current interval in 1/256 ticks */
   uint32_t pulse;      /* pulse number of the origin (tail mode: its notes) */
+  uint8_t  velocity;   /* velocity of the origin pulse (with accent) */
+  uint8_t  silent;     /* the origin pulse was silenced (probability < 0) */
 } gen_repeat_t;
 
 /* Playback state of one track. Not persistent. */
@@ -160,6 +192,7 @@ typedef struct {
   int16_t  pos;        /* step played last, -1 after reset */
   uint32_t loops;      /* completed passes through all steps */
   uint32_t pulses;     /* pulses played since the reset (drives the style) */
+  uint32_t grid;       /* next grid tick to process (runs ahead by the lookahead) */
   gen_repeat_t rep[GEN_MAX_TAILS];
 } gen_state_t;
 
@@ -262,6 +295,28 @@ int      gen_phrase_offset(const gen_track_t *t, uint32_t tick);
 int      gen_pulse_notes_at(const gen_track_t *t, uint32_t pulse, uint32_t tick,
                             uint8_t notes[GEN_MAX_PITCHES]);
 
+/* ---- groove ---- */
+
+/* Short name of a groove (max. 5 characters), "?" if out of range. */
+const char *gen_groove_name(uint8_t groove);
+
+/* Groove shape 0..256 (128 = no change) for a step at a tick. */
+int      gen_groove_shape(const gen_track_t *t, uint8_t step, uint32_t tick);
+
+/* Velocity 1..127 of a pulse on a step at a tick: base velocity changed by
+ * accent * groove. */
+uint8_t  gen_accent_velocity(const gen_track_t *t, uint8_t step, uint32_t tick);
+
+/* Micro timing shift in ticks of a pulse on grid tick 'tick'. */
+int      gen_timing_shift(const gen_track_t *t, uint32_t tick);
+
+/* Ticks the generator decides ahead of time, so notes can move earlier. */
+uint16_t gen_lookahead(const gen_track_t *t);
+
+/* 1 if note 'index' (0 = the pulse, 1.. = repeats) of a pulse number is
+ * silenced by the probability (deterministic, depends on prob_phase). */
+int      gen_prob_silenced(const gen_track_t *t, uint32_t pulse, uint32_t index);
+
 /* ---- note repeater ---- */
 
 /* Interval of the first repeat in GEN_PPQN ticks. */
@@ -285,20 +340,22 @@ int      gen_repeats_active(const gen_state_t *s);
 /* ---- playback ---- */
 void     gen_state_reset(gen_state_t *s);
 
-/* Call once per GEN_PPQN tick, without gaps; tick 0 is the start of
- * playback. Plays the pulse of a step and the repeats due on this tick.
- * Writes up to max_events events (more are dropped) and returns their
- * number. */
+/* Call once per GEN_PPQN tick; tick 0 is the start of playback. Processes
+ * all grid ticks up to tick + gen_lookahead(): pulses of steps and repeats,
+ * with their offset from 'tick' (timing, delay, lookahead). Skipped ticks
+ * are caught up (their notes come out at once). Writes up to max_events
+ * events (more are dropped) and returns their number. */
 int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
                   gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    5
+#define GEN_PACK_VERSION    6
 #define GEN_PACKED_SIZE_V1  27
 #define GEN_PACKED_SIZE_V2  42
 #define GEN_PACKED_SIZE_V3  45
 #define GEN_PACKED_SIZE_V4  51
-#define GEN_PACKED_SIZE     54    /* size of the current version */
+#define GEN_PACKED_SIZE_V5  54
+#define GEN_PACKED_SIZE     62    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */

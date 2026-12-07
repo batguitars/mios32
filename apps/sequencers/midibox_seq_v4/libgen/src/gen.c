@@ -64,6 +64,18 @@ static const uint16_t sine_quarter[17] = {
   0, 25, 50, 74, 98, 121, 142, 162, 181, 198, 213, 226, 237, 245, 251, 255, 256
 };
 
+static const char groove_names[GEN_GROOVE_COUNT][6] = {
+  "Beat", "Funk", "Clave", "Shufl", "Saw", "Tri", "Sine", "Pulse",
+};
+
+/* per-step velocity profiles, 0..16 (8 = no change). Our own shapes. */
+static const uint8_t groove_steps[4][16] = {
+  {16, 2, 8, 2, 12, 2, 8, 2, 14, 2, 8, 2, 12, 2, 8, 4 },  /* beat: quarters, then 8ths */
+  {10, 4,12,14,  4,12, 6,14, 10, 4,12,14,  4,12,16, 6 },  /* funk: off-beat 16ths */
+  {16, 4, 4,16,  4, 4,16, 4,  4, 4,16, 4, 16, 4, 4, 4 },  /* clave: 3-3-4-2-4 accents */
+  {14, 0,10, 0, 14, 0,10, 0, 14, 0,10, 0, 16, 0,12, 2 },  /* shuffle: long-short */
+};
+
 static uint8_t clamp_u8(int v, int lo, int hi)
 {
   return (uint8_t)(v < lo ? lo : (v > hi ? hi : v));
@@ -122,6 +134,14 @@ void gen_track_init(gen_track_t *t)
   t->phrase = GEN_PHRASE_CAD1;
   t->range = 0;
   t->phrase_bars = 4;
+  t->groove = GEN_GROOVE_BEAT;
+  t->accent = 0;
+  t->groove_bars = 4;
+  t->timing = 0;
+  t->timing_mult = 0;
+  t->delay = 0;
+  t->probability = 0;
+  t->prob_phase = 0;
 }
 
 void gen_track_sanitize(gen_track_t *t)
@@ -177,6 +197,18 @@ void gen_track_sanitize(gen_track_t *t)
   if( t->range > GEN_RANGE_MAX ) t->range = GEN_RANGE_MAX;
   else if( t->range < -GEN_RANGE_MAX ) t->range = -GEN_RANGE_MAX;
   t->phrase_bars = clamp_u8(t->phrase_bars, 1, GEN_PHRASE_BARS_MAX);
+  if( t->groove >= GEN_GROOVE_COUNT )
+    t->groove = GEN_GROOVE_BEAT;
+  if( t->accent > GEN_ACCENT_MAX ) t->accent = GEN_ACCENT_MAX;
+  else if( t->accent < -GEN_ACCENT_MAX ) t->accent = -GEN_ACCENT_MAX;
+  t->groove_bars = clamp_u8(t->groove_bars, 1, GEN_GROOVE_BARS_MAX);
+  if( t->timing > GEN_TIMING_MAX ) t->timing = GEN_TIMING_MAX;
+  else if( t->timing < -GEN_TIMING_MAX ) t->timing = -GEN_TIMING_MAX;
+  if( t->timing_mult > GEN_TIMING_MULT_MAX ) t->timing_mult = GEN_TIMING_MULT_MAX;
+  if( t->delay > GEN_DELAY_MAX ) t->delay = GEN_DELAY_MAX;
+  else if( t->delay < -GEN_DELAY_MAX ) t->delay = -GEN_DELAY_MAX;
+  if( t->probability > GEN_PROB_MAX ) t->probability = GEN_PROB_MAX;
+  else if( t->probability < -GEN_PROB_MAX ) t->probability = -GEN_PROB_MAX;
 }
 
 int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
@@ -207,7 +239,15 @@ int gen_track_equal(const gen_track_t *a, const gen_track_t *b)
     a->pace == b->pace &&
     a->phrase == b->phrase &&
     a->range == b->range &&
-    a->phrase_bars == b->phrase_bars;
+    a->phrase_bars == b->phrase_bars &&
+    a->groove == b->groove &&
+    a->accent == b->accent &&
+    a->groove_bars == b->groove_bars &&
+    a->timing == b->timing &&
+    a->timing_mult == b->timing_mult &&
+    a->delay == b->delay &&
+    a->probability == b->probability &&
+    a->prob_phase == b->prob_phase;
 }
 
 static uint16_t div_ticks(uint8_t division, uint16_t free_div)
@@ -700,12 +740,90 @@ void gen_state_reset(gen_state_t *s)
   s->pos = -1;
   s->loops = 0;
   s->pulses = 0;
+  s->grid = 0;
   gen_repeats_stop(s);
 }
 
+/* ---- groove ---- */
+
+const char *gen_groove_name(uint8_t groove)
+{
+  return groove < GEN_GROOVE_COUNT ? groove_names[groove] : "?";
+}
+
+int gen_groove_shape(const gen_track_t *t, uint8_t step, uint32_t tick)
+{
+  if( t->groove < GEN_GROOVE_SAW )
+    return groove_steps[t->groove][step % 16] * 16;
+  if( t->groove < GEN_GROOVE_COUNT ) {
+    uint32_t bars = t->groove_bars < 1 ? 1 : (t->groove_bars > GEN_GROOVE_BARS_MAX ? GEN_GROOVE_BARS_MAX : t->groove_bars);
+    uint32_t len = bars * 4 * GEN_PPQN;
+    uint32_t pos = (tick % len) * GEN_PHRASE_RES / len;
+    return gen_phrase_shape((uint8_t)(GEN_PHRASE_SAW + (t->groove - GEN_GROOVE_SAW)), pos);
+  }
+  return 128;
+}
+
+uint8_t gen_accent_velocity(const gen_track_t *t, uint8_t step, uint32_t tick)
+{
+  int v = t->velocity;
+  if( t->accent ) {
+    /* full accent: +/-127 between the lowest and highest shape value */
+    int d = t->accent * (gen_groove_shape(t, step, tick) - 128) * 127;
+    v += d >= 0 ? (d + 6400) / 12800 : -((-d + 6400) / 12800);
+  }
+  return (uint8_t)(v < 1 ? 1 : (v > 127 ? 127 : v));
+}
+
+static uint32_t timing_unit(const gen_track_t *t)
+{
+  unsigned mult = t->timing_mult > GEN_TIMING_MULT_MAX ? GEN_TIMING_MULT_MAX : t->timing_mult;
+  return (uint32_t)gen_division_ticks(t) << mult;
+}
+
+int gen_timing_shift(const gen_track_t *t, uint32_t tick)
+{
+  uint32_t u = timing_unit(t);
+  int timing = t->timing;
+  if( timing == 0 || tick % (2 * u) != u )
+    return 0; /* only every 2nd subdivision moves */
+  if( timing > GEN_TIMING_MAX ) timing = GEN_TIMING_MAX;
+  if( timing < -GEN_TIMING_MAX ) timing = -GEN_TIMING_MAX;
+  return timing * (int)u / (2 * GEN_TIMING_MAX);
+}
+
+uint16_t gen_lookahead(const gen_track_t *t)
+{
+  int early = 0;
+  if( t->timing < 0 ) {
+    int timing = t->timing < -GEN_TIMING_MAX ? -GEN_TIMING_MAX : t->timing;
+    early += -timing * (int)timing_unit(t) / (2 * GEN_TIMING_MAX);
+  }
+  if( t->delay < 0 )
+    early += t->delay < -GEN_DELAY_MAX ? GEN_DELAY_MAX : -t->delay;
+  return (uint16_t)early;
+}
+
+int gen_prob_silenced(const gen_track_t *t, uint32_t pulse, uint32_t index)
+{
+  int p = t->probability < 0 ? -t->probability : t->probability;
+  uint32_t h;
+  if( p == 0 )
+    return 0;
+  if( p >= GEN_PROB_MAX )
+    return 1;
+  h = pulse * 0x9E3779B1u ^ (index + 1u) * 0x85EBCA77u ^ (t->prob_phase + 1u) * 0xC2B2AE3Du;
+  h ^= h >> 15;
+  h *= 0x2C1B3C6Du;
+  h ^= h >> 12;
+  h *= 0x297A2D39u;
+  h ^= h >> 15;
+  return (int)(h % 100u) < p;
+}
+
 /* adds the notes of a pulse number as events */
-static int emit(const gen_track_t *t, uint32_t pulse, uint32_t tick, int velocity,
-                uint16_t length, gen_event_t *events, int count, int max_events)
+static int emit(const gen_track_t *t, uint32_t pulse, uint32_t grid, int32_t offset,
+                int velocity, uint16_t length, gen_event_t *events, int count, int max_events)
 {
   uint8_t notes[GEN_MAX_PITCHES];
   int i, n;
@@ -714,13 +832,17 @@ static int emit(const gen_track_t *t, uint32_t pulse, uint32_t tick, int velocit
     return count; /* ramped down to silence */
   if( velocity > 127 )
     velocity = 127;
+  if( offset < 0 )
+    offset = 0;   /* too late to move it earlier */
+  if( offset > 0xffff )
+    offset = 0xffff;
 
-  n = gen_pulse_notes_at(t, pulse, tick, notes);
+  n = gen_pulse_notes_at(t, pulse, grid, notes);
   for(i = 0; i < n && count < max_events; ++i) {
     events[count].note = notes[i];
     events[count].velocity = (uint8_t)velocity;
     events[count].length = length;
-    events[count].offset = 0;
+    events[count].offset = (uint16_t)offset;
     ++count;
   }
   return count;
@@ -737,8 +859,9 @@ static uint32_t next_interval(const gen_track_t *t, uint32_t interval)
   return interval < min ? min : (interval > max ? max : interval);
 }
 
-static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
-                     gen_event_t *events, int max_events)
+/* a step starts on grid tick g; tick = current tick */
+static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t tick,
+                     gen_event_t *events, int count, int max_events)
 {
   unsigned steps = t->steps ? t->steps : 1;
   unsigned next;
@@ -755,11 +878,14 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
   s->pos = (int16_t)next;
 
   if( !gen_is_pulse(t, (uint8_t)next) )
-    return 0;
+    return count;
 
   {
     uint32_t pulse = s->pulses++;
     uint16_t first = gen_repeat_ticks(t);
+    uint8_t velocity = gen_accent_velocity(t, (uint8_t)next, g);
+    int silent_all = t->probability < 0 && gen_prob_silenced(t, pulse, 0);
+    int silent = silent_all || (t->probability > 0 && gen_prob_silenced(t, pulse, 0));
     int i, slot = 0;
 
     if( !(t->flags & GEN_FLAG_TAIL) )
@@ -779,16 +905,20 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
       s->rep[slot].done = 0;
       s->rep[slot].pulse = pulse;
       s->rep[slot].interval = (uint32_t)first << 8;
-      s->rep[slot].next = tick + first;
+      s->rep[slot].next = g + first;
+      s->rep[slot].velocity = velocity;
+      s->rep[slot].silent = (uint8_t)silent_all;
     }
 
-    return emit(t, pulse, tick, t->velocity,
-                t->repeats > 0 ? gen_repeat_gate(t, first) : gen_gate_length(t),
-                events, 0, max_events);
+    if( silent )
+      return count;
+    return emit(t, pulse, g, (int32_t)(g - tick) + gen_timing_shift(t, g) + t->delay,
+                velocity, t->repeats > 0 ? gen_repeat_gate(t, first) : gen_gate_length(t),
+                events, count, max_events);
   }
 }
 
-static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
+static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t tick,
                        gen_event_t *events, int count, int max_events)
 {
   int i;
@@ -798,7 +928,7 @@ static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
     uint32_t pulse, interval;
     int velocity;
 
-    if( !r->active || (int32_t)(tick - r->next) < 0 )
+    if( !r->active || (int32_t)(g - r->next) < 0 )
       continue;
 
     if( t->repeats == 0 || (t->repeats != GEN_REPEATS_INF && r->done >= t->repeats) ) {
@@ -808,35 +938,48 @@ static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
 
     if( r->done < 255 )
       ++r->done;
-    velocity = t->velocity + t->ramp * r->done;
+    velocity = r->velocity + t->ramp * r->done;
 
     /* choke: the style goes on through the repeats; tail: the notes of
      * the origin pulse */
     pulse = (t->flags & GEN_FLAG_TAIL) ? r->pulse : s->pulses++;
 
     interval = next_interval(t, r->interval);
-    count = emit(t, pulse, tick, velocity, gen_repeat_gate(t, interval >> 8), events, count, max_events);
+    if( !r->silent && !(t->probability > 0 && gen_prob_silenced(t, r->pulse, r->done)) )
+      count = emit(t, pulse, g, (int32_t)(g - tick) + t->delay, velocity,
+                   gen_repeat_gate(t, interval >> 8), events, count, max_events);
 
     if( t->repeats != GEN_REPEATS_INF && r->done >= t->repeats ) {
       r->active = 0;
     } else {
       r->interval = interval;
-      r->next = tick + (interval >> 8);
+      r->next = g + (interval >> 8);
     }
   }
   return count;
 }
 
+#define MAX_CATCH_UP (16 * GEN_PPQN) /* grid ticks processed in one call at most */
+
 int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
              gen_event_t *events, int max_events)
 {
+  uint32_t target = tick + gen_lookahead(t);
   int count = 0;
 
   if( max_events < 0 )
     max_events = 0;
-  if( tick % gen_division_ticks(t) == 0 )
-    count = step_tick(t, s, tick, events, max_events);
-  return repeat_tick(t, s, tick, events, count, max_events);
+  if( (int32_t)(target - s->grid) > MAX_CATCH_UP )
+    s->grid = target - MAX_CATCH_UP;
+
+  /* the lookahead may have shrunk: then the grid is ahead and waits */
+  while( (int32_t)(target - s->grid) >= 0 ) {
+    uint32_t g = s->grid++;
+    if( g % gen_division_ticks(t) == 0 )
+      count = step_tick(t, s, g, tick, events, count, max_events);
+    count = repeat_tick(t, s, g, tick, events, count, max_events);
+  }
+  return count;
 }
 
 /* ---- storage ---- */
@@ -900,6 +1043,15 @@ size_t gen_track_pack(const gen_track_t *t, uint8_t *buf, size_t size)
   buf[51] = t->phrase;
   buf[52] = (uint8_t)t->range;
   buf[53] = t->phrase_bars;
+  /* version 6 */
+  buf[54] = t->groove;
+  buf[55] = (uint8_t)t->accent;
+  buf[56] = t->groove_bars;
+  buf[57] = (uint8_t)t->timing;
+  buf[58] = t->timing_mult;
+  buf[59] = (uint8_t)t->delay;
+  buf[60] = (uint8_t)t->probability;
+  buf[61] = t->prob_phase;
   return GEN_PACKED_SIZE;
 }
 
@@ -910,7 +1062,8 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
       (buf[0] == 2 && size < GEN_PACKED_SIZE_V2) ||
       (buf[0] == 3 && size < GEN_PACKED_SIZE_V3) ||
       (buf[0] == 4 && size < GEN_PACKED_SIZE_V4) ||
-      (buf[0] == 5 && size < GEN_PACKED_SIZE) ) {
+      (buf[0] == 5 && size < GEN_PACKED_SIZE_V5) ||
+      (buf[0] == 6 && size < GEN_PACKED_SIZE) ) {
     gen_track_init(t);
     return -1;
   }
@@ -953,6 +1106,16 @@ int gen_track_unpack(gen_track_t *t, const uint8_t *buf, size_t size)
     t->phrase = buf[51];
     t->range = (int8_t)buf[52];
     t->phrase_bars = buf[53];
+  }
+  if( buf[0] >= 6 ) {
+    t->groove = buf[54];
+    t->accent = (int8_t)buf[55];
+    t->groove_bars = buf[56];
+    t->timing = (int8_t)buf[57];
+    t->timing_mult = buf[58];
+    t->delay = (int8_t)buf[59];
+    t->probability = (int8_t)buf[60];
+    t->prob_phase = buf[61];
   }
   gen_track_sanitize(t);
   return 0;

@@ -790,6 +790,69 @@ static int selftest_gen(void)
          inf_ok ? "ok  " : "FAIL", running, stopped);
   failed |= !inf_ok;
 
+  // groove view (SELECT, repeats off first): accent +100 (GP3), timing +50
+  // (GP5): steps 0 2 4 7 10 13 get the Beat profile velocities, the odd
+  // 16ths (7, 13) are 6 generator ticks = 24 sequencer ticks late; with
+  // timing -50 they are early (generator lookahead)
+  EMU_INPUT_EncoderAdd(2, -60);
+  run_ms(50);
+  click_button(seq_hwcfg_button.select);
+  run_ms(100);
+  EMU_INPUT_EncoderAdd(3, 100);
+  run_ms(50);
+  EMU_INPUT_EncoderAdd(5, 50);
+  run_ms(200);
+  SEQ_GEN_TrackGet(track, &gt);
+  EMU_LCD_LineGet(0, 1, line0);
+  EMU_LCD_LineGet(1, 1, line);
+  int grv_ok = gt.repeats == 0 && gt.accent == 100 && gt.timing == 50 && gt.groove == GEN_GROOVE_BEAT;
+  int grv_lcd_ok = strcmp(line0, "G1T1 Beat +100  ---  +50   x1    0    0 ") == 0 &&
+    strncmp(line, "   0 9 0 7 0 9 0 7 0 9 0 7 0 9 0 7 3", 36) == 0;
+  printf("%s: Gen groove view: %s, accent %+d, timing %+d, LCD \"%s\" \"%s\"\n",
+         (grv_ok && grv_lcd_ok) ? "ok  " : "FAIL", gen_groove_name(gt.groove), gt.accent, gt.timing, line0, line);
+  failed |= !(grv_ok && grv_lcd_ok);
+
+  for(int pass=0; pass<2; ++pass) {
+    static const int step_of[6] = { 0, 2, 4, 7, 10, 13 };
+    static const u8 vel[6] = { 127, 100, 127, 5, 100, 5 };
+    if( pass == 1 ) {
+      EMU_INPUT_EncoderAdd(5, -100); // timing -50
+      run_ms(100);
+    }
+    int shift = pass ? -24 : 24;
+    EMU_MIDI_TxCaptureStart(USB0);
+    EMU_MIDI_TerminalInput("play");
+    run_ms(2500);
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    n = EMU_MIDI_TxCaptureGet(notes, 256);
+    int ons = 0, wrong_time = 0, wrong_vel = 0;
+    u32 t0 = 0;
+    for(int i=0; i<n; ++i) {
+      if( !notes[i].velocity )
+        continue;
+      if( ons == 0 )
+        t0 = notes[i].tick;
+      int k = ons % 6, loop = ons / 6;
+      long expected = (long)(loop * 16 + step_of[k]) * 96 + ((step_of[k] & 1) ? shift : 0);
+      // events scheduled ahead leave the SEQ's MIDI out queue as soon as
+      // the BPM tick reaches their timestamp, immediate ones one tick
+      // later: +/-1 tick
+      long dt = (long)(notes[i].tick - t0) - expected;
+      if( dt < -1 || dt > 1 ) {
+        ++wrong_time;
+        printf("      note %d (step %d): at %ld, expected %ld\n", ons, step_of[k], (long)(notes[i].tick - t0), expected);
+      }
+      if( notes[i].velocity != vel[k] )
+        ++wrong_vel;
+      ++ons;
+    }
+    int ok = ons >= 8 && !wrong_time && !wrong_vel;
+    printf("%s: played %d notes with groove, timing %+d: wrong timing %d, velocity %d\n",
+           ok ? "ok  " : "FAIL", ons, pass ? -50 : 50, wrong_time, wrong_vel);
+    failed |= !ok;
+  }
+
   click_button(seq_hwcfg_button.select); // back to the rhythm view
 
   // save and load: pattern A2 of bank 1 with the Gen track. The original A2

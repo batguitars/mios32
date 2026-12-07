@@ -2,7 +2,7 @@
 /*
  * Gen track page
  *
- * Five views, SELECT switches to the next one:
+ * Six views, SELECT switches to the next one:
  *
  * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
  *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
@@ -25,6 +25,10 @@
  *   time, free time, velocity ramp, pace and choke/tail mode. GP button 16
  *   stops running repeats. The right LCD shows when the repeats play and
  *   their velocities.
+ *
+ * Groove: GP encoders 1-9 edit groove template, accent, groove length,
+ *   micro timing and its subdivision, delay, probability and its phase. The
+ *   right LCD shows the velocity of the steps (0-9).
  *
  * ==========================================================================
  *
@@ -61,7 +65,8 @@
 #define VIEW_VOICE         2
 #define VIEW_PHRASE        3
 #define VIEW_REPEAT        4
-#define NUM_VIEWS          5
+#define VIEW_GROOVE        5
+#define NUM_VIEWS          6
 
 // rhythm view
 #define NUM_RHYTHM_ITEMS   9
@@ -106,6 +111,17 @@
 #define ITEM_PH_RANGE      2
 #define ITEM_PH_BARS       3
 
+// groove view (ITEM_GXTY is item 0 as well)
+#define NUM_GROOVE_ITEMS   9
+#define ITEM_G_GROOVE      1
+#define ITEM_G_ACCENT      2
+#define ITEM_G_BARS        3
+#define ITEM_G_TIMING      4
+#define ITEM_G_MULT        5
+#define ITEM_G_DELAY       6
+#define ITEM_G_PROB        7
+#define ITEM_G_PHASE       8
+
 #define KEYS_MENU          0
 #define KEYS_SCALE         1
 
@@ -146,6 +162,7 @@ static u8 NumItems(void)
   if( view == VIEW_VOICE ) return NUM_VOICE_ITEMS;
   if( view == VIEW_REPEAT ) return NUM_REPEAT_ITEMS;
   if( view == VIEW_PHRASE ) return NUM_PHRASE_ITEMS;
+  if( view == VIEW_GROOVE ) return NUM_GROOVE_ITEMS;
   return NUM_RHYTHM_ITEMS;
 }
 
@@ -193,6 +210,35 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
       break;
     case ITEM_TRANSPOSE:
       gt->transpose = IncValue(gt->transpose, -GEN_TRANSPOSE_MAX, GEN_TRANSPOSE_MAX, incrementer, 0);
+      break;
+    default:
+      return 0;
+    }
+  } else if( view == VIEW_GROOVE ) {
+    switch( item ) {
+    case ITEM_G_GROOVE:
+      gt->groove = IncValue(gt->groove, 0, GEN_GROOVE_COUNT - 1, incrementer, 0);
+      break;
+    case ITEM_G_ACCENT:
+      gt->accent = IncValue(gt->accent, -GEN_ACCENT_MAX, GEN_ACCENT_MAX, incrementer, 0);
+      break;
+    case ITEM_G_BARS:
+      gt->groove_bars = IncValue(gt->groove_bars, 1, GEN_GROOVE_BARS_MAX, incrementer, 0);
+      break;
+    case ITEM_G_TIMING:
+      gt->timing = IncValue(gt->timing, -GEN_TIMING_MAX, GEN_TIMING_MAX, incrementer, 0);
+      break;
+    case ITEM_G_MULT:
+      gt->timing_mult = IncValue(gt->timing_mult, 0, GEN_TIMING_MULT_MAX, incrementer, 0);
+      break;
+    case ITEM_G_DELAY:
+      gt->delay = IncValue(gt->delay, -GEN_DELAY_MAX, GEN_DELAY_MAX, incrementer, 0);
+      break;
+    case ITEM_G_PROB:
+      gt->probability = IncValue(gt->probability, -GEN_PROB_MAX, GEN_PROB_MAX, incrementer, 0);
+      break;
+    case ITEM_G_PHASE:
+      gt->prob_phase = IncValue(gt->prob_phase, 0, 255, incrementer, 1);
       break;
     default:
       return 0;
@@ -320,7 +366,7 @@ static s32 LED_Handler(u16 *gp_leds)
     *gp_leds = KeyboardBits(&gt);
     return 0;
   }
-  if( view == VIEW_VOICE || view == VIEW_PHRASE ) {
+  if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE ) {
     *gp_leds = 0;
     return 0;
   }
@@ -453,7 +499,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
     if( view == VIEW_PITCH )
       return KeyboardButton(visible_track, (u8)button);
-    if( view == VIEW_VOICE || view == VIEW_PHRASE )
+    if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE )
       return 0;
     if( view == VIEW_REPEAT ) {
       if( button != SEQ_UI_BUTTON_GP16 )
@@ -536,7 +582,7 @@ static void PrintSigned(int value)
 {
   char sign = (value > 0) ? '+' : ((value < 0) ? '-' : ' ');
   int abs_value = (value < 0) ? -value : value;
-  SEQ_LCD_PrintFormattedString(abs_value >= 10 ? " %c%d " : "  %c%d ", sign, abs_value);
+  SEQ_LCD_PrintFormattedString(abs_value >= 100 ? "%c%d " : (abs_value >= 10 ? " %c%d " : "  %c%d "), sign, abs_value);
 }
 
 static u8 Flash(u8 item)
@@ -832,6 +878,80 @@ static void LCD_Phrase(u8 visible_track, const gen_track_t *gt)
   SEQ_LCD_PrintSpaces(5);
 }
 
+static void LCD_Groove(const gen_track_t *gt)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk. Grv. Acc. Bars Tim. Mult Dly. Prob Phs.  Velocity of the steps (0-9)
+  // G1T1 Beat   +50  ---  +20   x1    0  -10    0 9 3 6 3 8 3 6 3 9 3 6 3 8 3 6 4
+
+  int i;
+
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Trk. Grv. Acc. Bars Tim. Mult Dly. Prob ");
+  SEQ_LCD_PrintString("Phs.  Velocity of the steps (0-9)       ");
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+
+  if( Flash(ITEM_G_GROOVE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString("%-5s", gen_groove_name(gt->groove));
+
+  if( Flash(ITEM_G_ACCENT) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->accent);
+
+  if( Flash(ITEM_G_BARS) )
+    SEQ_LCD_PrintSpaces(5);
+  else if( gt->groove >= GEN_GROOVE_SAW )
+    SEQ_LCD_PrintFormattedString(" %3d ", gt->groove_bars);
+  else
+    SEQ_LCD_PrintString(" --- ");
+
+  if( Flash(ITEM_G_TIMING) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->timing);
+
+  if( Flash(ITEM_G_MULT) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString("  x%d ", 1 << gt->timing_mult);
+
+  if( Flash(ITEM_G_DELAY) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->delay);
+
+  if( Flash(ITEM_G_PROB) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    PrintSigned(gt->probability);
+
+  if( Flash(ITEM_G_PHASE) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %3d ", gt->prob_phase);
+
+  // velocity of the steps of the current step view, 0..9
+  {
+    u16 offset = ViewOffset();
+    u32 div = gen_division_ticks(gt);
+    for(i=0; i<16; ++i) {
+      u16 step = offset + i;
+      u8 v = gen_accent_velocity(gt, (u8)step, step * div);
+      SEQ_LCD_PrintChar('0' + (v * 9 + 63) / 127);
+      SEQ_LCD_PrintChar(' ');
+    }
+  }
+  SEQ_LCD_PrintSpaces(3);
+}
+
 static void LCD_Repeat(const gen_track_t *gt)
 {
   // layout:
@@ -942,6 +1062,8 @@ static s32 LCD_Handler(u8 high_prio)
     LCD_Phrase(visible_track, &gt);
   else if( view == VIEW_REPEAT )
     LCD_Repeat(&gt);
+  else if( view == VIEW_GROOVE )
+    LCD_Groove(&gt);
   else
     LCD_Rhythm(visible_track, &gt);
 
