@@ -2,7 +2,7 @@
 /*
  * Gen track page
  *
- * Six views, SELECT switches to the next one:
+ * Seven views, SELECT switches to the next one:
  *
  * Rhythm: GP encoders 1-9 edit the rhythm parameters (and transpose) of all
  *   selected Gen tracks, the GP buttons toggle pulses on the 16 steps of the
@@ -29,6 +29,13 @@
  * Groove: GP encoders 1-9 edit groove template, accent, groove length,
  *   micro timing and its subdivision, delay, probability and its phase. The
  *   right LCD shows the velocity of the steps (0-9).
+ *
+ * Cycle: GP encoders 1-4: number of cycles, cycle edit slot (Off, 1-16) and
+ *   what the GP buttons do with slots 1-16: Edit (select the slot to edit),
+ *   Mute, Clear or Copy (source, then destination). While a slot is edited
+ *   all views show and change its parameters ("CyN" instead of "Trk.");
+ *   outside of cycle edit, changes apply to all cycles relatively. Manual
+ *   pulses and the user scale are the same in all cycles.
  *
  * ==========================================================================
  *
@@ -66,7 +73,8 @@
 #define VIEW_PHRASE        3
 #define VIEW_REPEAT        4
 #define VIEW_GROOVE        5
-#define NUM_VIEWS          6
+#define VIEW_CYCLE         6
+#define NUM_VIEWS          7
 
 // rhythm view
 #define NUM_RHYTHM_ITEMS   9
@@ -122,6 +130,18 @@
 #define ITEM_G_PROB        7
 #define ITEM_G_PHASE       8
 
+// cycle view (ITEM_GXTY is item 0 as well)
+#define NUM_CYCLE_ITEMS    4
+#define ITEM_C_CYCLES      1
+#define ITEM_C_EDIT        2
+#define ITEM_C_ACTION      3
+
+#define ACTION_EDIT        0
+#define ACTION_MUTE        1
+#define ACTION_CLEAR       2
+#define ACTION_COPY        3
+#define NUM_ACTIONS        4
+
 #define KEYS_MENU          0
 #define KEYS_SCALE         1
 
@@ -146,6 +166,11 @@ static u8 view = VIEW_RHYTHM;
 static u8 keyboard_octave = 5;   // MIDI octave: 5 = notes 60..71 (C-3 .. B-3)
 static u8 keyboard_mode = KEYS_MENU;
 static s8 harmony_moves;         // shown while the harmony encoder is turned
+static s8 edit_cycle = -1;       // cycle slot edited, -1: changes go to all cycles
+static u8 cycle_action = ACTION_EDIT;
+static s8 copy_source = -1;      // ACTION_COPY: source slot chosen
+
+static const char action_names[NUM_ACTIONS][6] = { "Edit ", "Mute ", "Clear", "Copy " };
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -163,6 +188,7 @@ static u8 NumItems(void)
   if( view == VIEW_REPEAT ) return NUM_REPEAT_ITEMS;
   if( view == VIEW_PHRASE ) return NUM_PHRASE_ITEMS;
   if( view == VIEW_GROOVE ) return NUM_GROOVE_ITEMS;
+  if( view == VIEW_CYCLE ) return NUM_CYCLE_ITEMS;
   return NUM_RHYTHM_ITEMS;
 }
 
@@ -322,6 +348,63 @@ static s32 IncItem(gen_track_t *gt, u8 item, s32 incrementer)
   return !gen_track_equal(&prev, gt);
 }
 
+// parameters shown for a track: those of the edited cycle, if any
+static void ShownTrackGet(u8 track, gen_track_t *gt)
+{
+  SEQ_GEN_TrackGet(track, gt);
+  if( edit_cycle >= 0 ) {
+    gen_cycles_t c;
+    gen_track_t base = *gt;
+    SEQ_GEN_CyclesGet(track, &c);
+    gen_cycle_apply(&base, &c, (u8)edit_cycle, gt);
+  }
+}
+
+// applies an edit function to a Gen track: in cycle edit to the parameters
+// of the edited slot (stored as overrides), else to the track (its cycle
+// overrides follow relatively). Returns 1 if something changed.
+typedef s32 (*edit_fn_t)(gen_track_t *gt, s32 arg);
+
+static s32 EditTrack(u8 track, edit_fn_t fn, s32 arg)
+{
+  gen_track_t base;
+  gen_cycles_t c;
+  SEQ_GEN_TrackGet(track, &base);
+  SEQ_GEN_CyclesGet(track, &c);
+
+  if( edit_cycle >= 0 ) {
+    gen_track_t before, after;
+    gen_cycle_apply(&base, &c, (u8)edit_cycle, &before);
+    after = before;
+    if( !fn(&after, arg) )
+      return 0;
+    if( gen_cycle_store(&c, (u8)edit_cycle, &base, &before, &after) < 0 )
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Cycle edits:", "memory full!");
+    SEQ_GEN_CyclesSet(track, &c);
+  } else {
+    gen_track_t before = base;
+    if( !fn(&base, arg) )
+      return 0;
+    gen_cycles_follow(&c, &before, &base);
+    SEQ_GEN_TrackSet(track, &base);
+    SEQ_GEN_CyclesSet(track, &c);
+  }
+  return 1;
+}
+
+static s32 IncSelectedItem(gen_track_t *gt, s32 incrementer)
+{
+  return IncItem(gt, ui_selected_item, incrementer);
+}
+
+static s32 ToggleNote(gen_track_t *gt, s32 note)
+{
+  if( gen_pitch_toggle(gt, (u8)note) )
+    return 1;
+  SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Pitch menu:", (gt->num_pitches <= 1) ? "1 note min." : "8 notes max.");
+  return 0;
+}
+
 // first step of the current step view, if it is within the track
 static u16 ViewOffset(void)
 {
@@ -360,7 +443,7 @@ static s32 LED_Handler(u16 *gp_leds)
   }
 
   gen_track_t gt;
-  SEQ_GEN_TrackGet(visible_track, &gt);
+  ShownTrackGet(visible_track, &gt);
 
   if( view == VIEW_PITCH ) {
     *gp_leds = KeyboardBits(&gt);
@@ -368,6 +451,18 @@ static s32 LED_Handler(u16 *gp_leds)
   }
   if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE ) {
     *gp_leds = 0;
+    return 0;
+  }
+  if( view == VIEW_CYCLE ) {
+    // active slots, playing slot inverted, edited slot flashes
+    gen_cycles_t c;
+    SEQ_GEN_CyclesGet(visible_track, &c);
+    u16 leds = (u16)((1 << c.num_cycles) - 1);
+    if( SEQ_BPM_IsRunning() )
+      leds ^= 1 << SEQ_GEN_CycleCurrentGet(visible_track);
+    if( edit_cycle >= 0 && ui_cursor_flash )
+      leds ^= 1 << edit_cycle;
+    *gp_leds = leds;
     return 0;
   }
   if( view == VIEW_REPEAT ) {
@@ -423,19 +518,43 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
     return 1;
   }
 
-  // relative change on all selected Gen tracks
   u8 changed = 0;
   u8 track;
+
+  // cycle view
+  if( view == VIEW_CYCLE ) {
+    switch( ui_selected_item ) {
+    case ITEM_C_CYCLES:
+      for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+	if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
+	  continue;
+	gen_cycles_t c;
+	SEQ_GEN_CyclesGet(track, &c);
+	u8 num = IncValue(c.num_cycles, 1, GEN_MAX_CYCLES, incrementer, 0);
+	if( num != c.num_cycles ) {
+	  c.num_cycles = num;
+	  SEQ_GEN_CyclesSet(track, &c);
+	  changed = 1;
+	}
+      }
+      return changed;
+    case ITEM_C_EDIT:
+      edit_cycle = IncValue(edit_cycle, -1, GEN_MAX_CYCLES - 1, incrementer, 0);
+      return 1;
+    case ITEM_C_ACTION:
+      cycle_action = IncValue(cycle_action, 0, NUM_ACTIONS - 1, incrementer, 0);
+      copy_source = -1;
+      return 1;
+    }
+    return 0;
+  }
+
+  // relative change on all selected Gen tracks (or their edited cycle)
   for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
     if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
       continue;
-
-    gen_track_t gt;
-    SEQ_GEN_TrackGet(track, &gt);
-    if( IncItem(&gt, ui_selected_item, incrementer) ) {
-      SEQ_GEN_TrackSet(track, &gt);
+    if( EditTrack(track, IncSelectedItem, incrementer) )
       changed = 1;
-    }
   }
 
   if( view == VIEW_PITCH && ui_selected_item == ITEM_P_HARMONY )
@@ -465,27 +584,64 @@ static s32 KeyboardButton(u8 visible_track, u8 key)
   if( key >= 12 )
     return 0;
 
-  gen_track_t gt;
-  SEQ_GEN_TrackGet(visible_track, &gt);
-
   if( keyboard_mode == KEYS_SCALE ) {
+    // the user scale is the same in all cycles
+    gen_track_t gt;
+    SEQ_GEN_TrackGet(visible_track, &gt);
     if( key == 0 )
       return 0; // the root is always in the scale
     gt.user_scale ^= 1 << key;
     if( gt.scale != GEN_SCALE_USER )
       gt.scale = GEN_SCALE_USER; // editing it selects it
-  } else {
-    int note = 12*keyboard_octave + key;
-    if( note > 127 )
-      return 0;
-    if( !gen_pitch_toggle(&gt, (u8)note) ) {
-      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Pitch menu:", (gt.num_pitches <= 1) ? "1 note min." : "8 notes max.");
-      return 0;
-    }
+    SEQ_GEN_TrackSet(visible_track, &gt);
+    return 1;
   }
 
-  SEQ_GEN_TrackSet(visible_track, &gt);
-  return 1;
+  int note = 12*keyboard_octave + key;
+  if( note > 127 )
+    return 0;
+  return EditTrack(visible_track, ToggleNote, note);
+}
+
+static s32 CycleButton(u8 slot)
+{
+  u8 track;
+  char buffer[21];
+
+  switch( cycle_action ) {
+  case ACTION_EDIT:
+    edit_cycle = (edit_cycle == slot) ? -1 : (s8)slot;
+    return 1;
+
+  case ACTION_COPY:
+    if( copy_source < 0 ) {
+      copy_source = slot;
+      sprintf(buffer, "Copy cycle %d to...", slot + 1);
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1500, buffer, "press destination");
+      return 1;
+    }
+    // no break
+  default:
+    for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+      if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
+	continue;
+      gen_cycles_t c;
+      SEQ_GEN_CyclesGet(track, &c);
+      if( cycle_action == ACTION_MUTE )
+	gen_cycle_mute(&c, slot, !gen_cycle_muted(&c, slot));
+      else if( cycle_action == ACTION_CLEAR )
+	gen_cycle_clear(&c, slot);
+      else if( gen_cycle_copy(&c, (u8)copy_source, slot) < 0 )
+	SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Cycle edits:", "memory full!");
+      SEQ_GEN_CyclesSet(track, &c);
+    }
+    if( cycle_action == ACTION_COPY ) {
+      sprintf(buffer, "Cycle %d copied", copy_source + 1);
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, buffer, "");
+      copy_source = -1;
+    }
+    return 1;
+  }
 }
 
 static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
@@ -501,6 +657,8 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
       return KeyboardButton(visible_track, (u8)button);
     if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE )
       return 0;
+    if( view == VIEW_CYCLE )
+      return CycleButton((u8)button);
     if( view == VIEW_REPEAT ) {
       if( button != SEQ_UI_BUTTON_GP16 )
 	return 0;
@@ -513,14 +671,19 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     }
 
     // toggle the pulse on this step of the visible track
-    gen_track_t gt;
-    SEQ_GEN_TrackGet(visible_track, &gt);
+    // manual pulses are the same in all cycles: toggled on the shown
+    // parameters, stored in the track
+    gen_track_t gt, base;
+    ShownTrackGet(visible_track, &gt);
     u16 step = ViewOffset() + (u16)button;
     if( step >= gt.steps )
       return 0; // beyond the last step
 
     gen_toggle_step(&gt, (u8)step);
-    SEQ_GEN_TrackSet(visible_track, &gt);
+    SEQ_GEN_TrackGet(visible_track, &base);
+    base.add_mask = gt.add_mask;
+    base.del_mask = gt.del_mask;
+    SEQ_GEN_TrackSet(visible_track, &base);
     return 1;
   }
 
@@ -1030,12 +1193,81 @@ static void LCD_Repeat(const gen_track_t *gt)
   SEQ_LCD_PrintSpaces(5);
 }
 
+static void LCD_Cycle(u8 visible_track)
+{
+  // layout:
+  // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
+  // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
+  // <--------------------------------------><-------------------------------------->
+  // Trk. Cyc. Edit Act. Now  Used           v   e
+  // G1T1    4    2 Edit    1 12/48          * o * M . . . . . . . . . . . .
+
+  int i;
+  gen_cycles_t c;
+  SEQ_GEN_CyclesGet(visible_track, &c);
+  int now = SEQ_BPM_IsRunning() ? SEQ_GEN_CycleCurrentGet(visible_track) : -1;
+
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Trk. Cyc. Edit Act. Now  Used          ");
+  SEQ_LCD_PrintChar(' ');
+  for(i=0; i<16; ++i) {
+    char ch = ' ';
+    if( i == now && i == edit_cycle ) ch = 'E';
+    else if( i == now ) ch = 'v';
+    else if( i == edit_cycle ) ch = 'e';
+    SEQ_LCD_PrintChar(ch);
+    SEQ_LCD_PrintChar(' ');
+  }
+  SEQ_LCD_PrintSpaces(7);
+
+  SEQ_LCD_CursorSet(0, 1);
+  PrintGxTyItem();
+
+  if( Flash(ITEM_C_CYCLES) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintFormattedString(" %3d ", c.num_cycles);
+
+  if( Flash(ITEM_C_EDIT) )
+    SEQ_LCD_PrintSpaces(5);
+  else if( edit_cycle < 0 )
+    SEQ_LCD_PrintString(" Off ");
+  else
+    SEQ_LCD_PrintFormattedString(" %3d ", edit_cycle + 1);
+
+  if( Flash(ITEM_C_ACTION) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintString(action_names[cycle_action]);
+
+  if( now < 0 )
+    SEQ_LCD_PrintString("   - ");
+  else
+    SEQ_LCD_PrintFormattedString(" %3d ", now + 1);
+
+  SEQ_LCD_PrintFormattedString("%2d/%d", c.count, GEN_MAX_CYCLE_EDITS);
+  SEQ_LCD_PrintSpaces(10);
+
+  // slots: '*' edited, 'o' active, 'M' muted, '.' inactive
+  SEQ_LCD_PrintChar(' ');
+  for(i=0; i<16; ++i) {
+    char ch;
+    if( gen_cycle_muted(&c, i) ) ch = 'M';
+    else if( i >= c.num_cycles ) ch = '.';
+    else if( gen_cycle_edits(&c, i) ) ch = '*';
+    else ch = 'o';
+    SEQ_LCD_PrintChar(ch);
+    SEQ_LCD_PrintChar(' ');
+  }
+  SEQ_LCD_PrintSpaces(7);
+}
+
 static s32 LCD_Handler(u8 high_prio)
 {
   u8 visible_track = SEQ_UI_VisibleTrackGet();
   u8 is_gen = IsGenTrack(visible_track);
   gen_track_t gt;
-  SEQ_GEN_TrackGet(visible_track, &gt);
+  ShownTrackGet(visible_track, &gt);
 
   if( high_prio ) {
     if( is_gen && view == VIEW_RHYTHM )
@@ -1064,8 +1296,16 @@ static s32 LCD_Handler(u8 high_prio)
     LCD_Repeat(&gt);
   else if( view == VIEW_GROOVE )
     LCD_Groove(&gt);
+  else if( view == VIEW_CYCLE )
+    LCD_Cycle(visible_track);
   else
     LCD_Rhythm(visible_track, &gt);
+
+  // cycle edit: the edited slot instead of "Trk."
+  if( edit_cycle >= 0 ) {
+    SEQ_LCD_CursorSet(0, 0);
+    SEQ_LCD_PrintFormattedString("Cy%-2d ", edit_cycle + 1);
+  }
 
   return 0; // no error
 }

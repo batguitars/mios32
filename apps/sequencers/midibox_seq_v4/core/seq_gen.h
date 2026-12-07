@@ -27,10 +27,13 @@
 // A Gen track stores its parameters at the start of its parameter layer
 // memory (seq_par_layer_value[track]). Bank files save that memory as it is,
 // so patterns, copy/paste and undo keep the Gen parameters without a file
-// format change. Layout: 'G', 'N', then the libgen block.
+// format change. Layout: 'G', 'N', then the libgen block; at offset 128
+// 'G', 'C' and the cycles (gen_cycles_t, only bytes: used in place).
 #define SEQ_GEN_STORAGE_MAGIC0   'G'
 #define SEQ_GEN_STORAGE_MAGIC1   'N'
-#define SEQ_GEN_STORAGE_SIZE     (2 + GEN_PACKED_SIZE)
+#define SEQ_GEN_CYCLES_OFFSET    128
+#define SEQ_GEN_CYCLES_MAGIC1    'C'
+#define SEQ_GEN_STORAGE_SIZE     (SEQ_GEN_CYCLES_OFFSET + 2 + sizeof(gen_cycles_t))
 
 // maximum number of notes a Gen track plays at once
 #define SEQ_GEN_MAX_EVENTS       32 // pulse + repeats of up to 4 chains
@@ -46,6 +49,12 @@ extern s32 SEQ_GEN_Init(u32 mode);
 // the defaults if not (return value 0)
 extern s32 SEQ_GEN_TrackGet(u8 track, gen_track_t *gt);
 extern s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt);
+
+// the same for the cycles (defaults if there are none)
+extern s32 SEQ_GEN_CyclesGet(u8 track, gen_cycles_t *c);
+extern s32 SEQ_GEN_CyclesSet(u8 track, const gen_cycles_t *c);
+// cycle slot that plays now
+extern s32 SEQ_GEN_CycleCurrentGet(u8 track);
 
 // played step of a Gen track (0..steps-1), -1 if it hasn't played yet
 extern s32 SEQ_GEN_PlayedStepGet(u8 track);

@@ -176,6 +176,36 @@ typedef struct {
   uint8_t  prob_phase;                 /* selects which notes are silenced */
 } gen_track_t;
 
+/* ---- parameter IDs (cycles, later random and step locks) ---- */
+typedef enum {
+  GEN_P_STEPS = 0, GEN_P_PULSES, GEN_P_ROTATE, GEN_P_DIVISION, GEN_P_VELOCITY,
+  GEN_P_SUSTAIN, GEN_P_SCALE, GEN_P_ROOT, GEN_P_TRANSPOSE, GEN_P_STYLE,
+  GEN_P_FLAGS, GEN_P_VOICING, GEN_P_REPEATS, GEN_P_REP_DIVISION, GEN_P_RAMP,
+  GEN_P_PACE, GEN_P_PHRASE, GEN_P_RANGE, GEN_P_PHRASE_BARS, GEN_P_GROOVE,
+  GEN_P_ACCENT, GEN_P_GROOVE_BARS, GEN_P_TIMING, GEN_P_TIMING_MULT, GEN_P_DELAY,
+  GEN_P_PROBABILITY, GEN_P_PROB_PHASE, GEN_P_NUM_PITCHES,
+  GEN_P_PITCH0,   /* .. GEN_P_PITCH0 + GEN_MAX_PITCHES - 1 */
+  GEN_P_COUNT = GEN_P_PITCH0 + GEN_MAX_PITCHES
+} gen_param_t;
+
+/* ---- cycles ----
+ * Up to 16 cycle slots per track, played one per loop of the track. A slot
+ * holds parameter overrides from a pool shared by all slots. Only bytes, no
+ * padding: hosts may store the struct as it is. */
+#define GEN_MAX_CYCLES       16
+#define GEN_DEFAULT_CYCLES   4
+#define GEN_MAX_CYCLE_EDITS  48   /* overrides of all slots together */
+#define GEN_CYCLES_VERSION   1
+
+typedef struct {
+  uint8_t  version;                    /* GEN_CYCLES_VERSION */
+  uint8_t  num_cycles;                 /* 1..GEN_MAX_CYCLES */
+  uint8_t  mute[2];                    /* bit n = slot n muted (little endian) */
+  uint8_t  count;                      /* used entries */
+  uint8_t  reserved;
+  uint8_t  edit[GEN_MAX_CYCLE_EDITS][3]; /* slot, gen_param_t, value */
+} gen_cycles_t;
+
 /* One chain of repeats after a pulse. */
 typedef struct {
   uint8_t  active;
@@ -337,6 +367,61 @@ int      gen_repeat_preview(const gen_track_t *t, uint32_t *offsets,
 /* Number of running repeat chains. */
 int      gen_repeats_active(const gen_state_t *s);
 
+/* ---- parameters by ID ---- */
+
+/* Short name (max. 5 characters), "?" for unknown IDs. */
+const char *gen_param_name(uint8_t id);
+int      gen_param_get(const gen_track_t *t, uint8_t id);
+/* Sets a value, clamped to the parameter's range. */
+void     gen_param_set(gen_track_t *t, uint8_t id, int value);
+void     gen_param_range(uint8_t id, int *min, int *max);
+
+/* ---- cycles ---- */
+void     gen_cycles_init(gen_cycles_t *c);
+/* Removes invalid entries, clamps the number of cycles. */
+void     gen_cycles_sanitize(gen_cycles_t *c);
+
+/* Slot that plays now (the loops of the track modulo the cycles). */
+uint8_t  gen_cycle_current(const gen_cycles_t *c, const gen_state_t *s);
+
+int      gen_cycle_muted(const gen_cycles_t *c, uint8_t slot);
+void     gen_cycle_mute(gen_cycles_t *c, uint8_t slot, int mute);
+
+/* Override of a parameter in a slot: returns 1 and the value if there is
+ * one. */
+int      gen_cycle_get(const gen_cycles_t *c, uint8_t slot, uint8_t id, int *value);
+/* Adds or changes an override. Returns -1 if the pool is full. */
+int      gen_cycle_set(gen_cycles_t *c, uint8_t slot, uint8_t id, int value);
+void     gen_cycle_unset(gen_cycles_t *c, uint8_t slot, uint8_t id);
+/* Number of overrides of a slot. */
+int      gen_cycle_edits(const gen_cycles_t *c, uint8_t slot);
+void     gen_cycle_clear(gen_cycles_t *c, uint8_t slot);
+/* Removes a parameter's overrides from all slots (the pitch menu IDs go
+ * together). */
+void     gen_cycle_clear_param(gen_cycles_t *c, uint8_t id);
+/* Copies the overrides of a slot to another one (replacing its own).
+ * Returns -1 if the pool is too small (nothing changed then). */
+int      gen_cycle_copy(gen_cycles_t *c, uint8_t from, uint8_t to);
+
+/* Parameters of a slot: the track with the slot's overrides. Returns 1 if
+ * the slot has overrides (out differs from t), else 0 (out = t). */
+int      gen_cycle_apply(const gen_track_t *t, const gen_cycles_t *c, uint8_t slot,
+                         gen_track_t *out);
+
+/* Stores the changes from 'before' to 'after' (both the parameters of the
+ * slot) as overrides of the slot. Values equal to the track's own remove
+ * the override. A changed pitch menu is stored as a whole. Returns -1 if
+ * the pool is full (the stored overrides are then incomplete). */
+int      gen_cycle_store(gen_cycles_t *c, uint8_t slot, const gen_track_t *t,
+                         const gen_track_t *before, const gen_track_t *after);
+
+/* After a change of the track's own parameters from 'before' to 'after'
+ * (outside of cycle edit): moves the overrides of the changed parameters
+ * by the same amount (relative edit of all cycles). Pitch menu overrides
+ * stay. */
+void     gen_cycles_follow(gen_cycles_t *c, const gen_track_t *before,
+                           const gen_track_t *after);
+
 /* ---- playback ---- */
 void     gen_state_reset(gen_state_t *s);
 
@@ -347,6 +432,10 @@ void     gen_state_reset(gen_state_t *s);
  * events (more are dropped) and returns their number. */
 int      gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
                   gen_event_t *events, int max_events);
+
+/* Like gen_tick(), with cycles (c may be NULL). */
+int      gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
+                         uint32_t tick, gen_event_t *events, int max_events);
 
 /* ---- storage ---- */
 #define GEN_PACK_VERSION    6

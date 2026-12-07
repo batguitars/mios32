@@ -1,7 +1,7 @@
 /*
  * libgen - rhythm engine (steps, Euclidean pulses, manual pulses, rotate,
  * division, sustain), pitch (pitch menu, scales, transpose, harmony),
- * voicing/style, range/phrase, note repeater and storage.
+ * voicing/style, range/phrase, groove, note repeater, cycles and storage.
  *
  * Copyright (c) 2026 batguitars
  * SPDX-License-Identifier: MIT
@@ -74,6 +74,48 @@ static const uint8_t groove_steps[4][16] = {
   {10, 4,12,14,  4,12, 6,14, 10, 4,12,14,  4,12,16, 6 },  /* funk: off-beat 16ths */
   {16, 4, 4,16,  4, 4,16, 4,  4, 4,16, 4, 16, 4, 4, 4 },  /* clave: 3-3-4-2-4 accents */
   {14, 0,10, 0, 14, 0,10, 0, 14, 0,10, 0, 16, 0,12, 2 },  /* shuffle: long-short */
+};
+
+/* parameter table: name, range, stored signed */
+typedef struct {
+  char    name[6];
+  int16_t min, max;
+  uint8_t is_signed;
+} param_info_t;
+
+static const param_info_t param_info[GEN_P_PITCH0] = {
+  { "Steps", GEN_MIN_STEPS, GEN_MAX_STEPS, 0 },
+  { "Pulse", 0, GEN_MAX_STEPS, 0 },
+  { "Rot.",  0, GEN_MAX_STEPS - 1, 0 },
+  { "Div.",  0, GEN_DIV_COUNT - 1, 0 },
+  { "Vel.",  1, 127, 0 },
+  { "Sus.",  0, GEN_SUSTAIN_MAX, 0 },
+  { "Scale", 0, GEN_SCALE_COUNT - 1, 0 },
+  { "Root",  0, 11, 0 },
+  { "Trns.", -GEN_TRANSPOSE_MAX, GEN_TRANSPOSE_MAX, 1 },
+  { "Style", 0, GEN_STYLE_COUNT - 1, 0 },
+  { "Flags", 0, GEN_FLAG_MONO | GEN_FLAG_DOWN | GEN_FLAG_TAIL, 0 },
+  { "Voic.", -GEN_VOICING_MAX, GEN_VOICING_MAX, 1 },
+  { "Rpts.", 0, GEN_REPEATS_INF, 0 },
+  { "Time",  0, GEN_DIV_COUNT - 1, 0 },
+  { "Ramp",  -GEN_RAMP_MAX, GEN_RAMP_MAX, 1 },
+  { "Pace",  -GEN_PACE_MAX, GEN_PACE_MAX, 1 },
+  { "Phr.",  0, GEN_PHRASE_COUNT - 1, 0 },
+  { "Range", -GEN_RANGE_MAX, GEN_RANGE_MAX, 1 },
+  { "PhBar", 1, GEN_PHRASE_BARS_MAX, 0 },
+  { "Grv.",  0, GEN_GROOVE_COUNT - 1, 0 },
+  { "Acc.",  -GEN_ACCENT_MAX, GEN_ACCENT_MAX, 1 },
+  { "GBars", 1, GEN_GROOVE_BARS_MAX, 0 },
+  { "Tim.",  -GEN_TIMING_MAX, GEN_TIMING_MAX, 1 },
+  { "TMult", 0, GEN_TIMING_MULT_MAX, 0 },
+  { "Delay", -GEN_DELAY_MAX, GEN_DELAY_MAX, 1 },
+  { "Prob",  -GEN_PROB_MAX, GEN_PROB_MAX, 1 },
+  { "Phase", 0, 255, 0 },
+  { "Notes", 1, GEN_MAX_PITCHES, 0 },
+};
+
+static const char pitch_names[GEN_MAX_PITCHES][6] = {
+  "Note1", "Note2", "Note3", "Note4", "Note5", "Note6", "Note7", "Note8",
 };
 
 static uint8_t clamp_u8(int v, int lo, int hi)
@@ -859,15 +901,11 @@ static uint32_t next_interval(const gen_track_t *t, uint32_t interval)
   return interval < min ? min : (interval > max ? max : interval);
 }
 
-/* a step starts on grid tick g; tick = current tick */
-static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t tick,
-                     gen_event_t *events, int count, int max_events)
+/* next step; steps may have shrunk since the last step */
+static void advance(const gen_track_t *t, gen_state_t *s)
 {
   unsigned steps = t->steps ? t->steps : 1;
-  unsigned next;
-
-  /* advance; steps may have shrunk since the last step */
-  next = (unsigned)(s->pos + 1);
+  unsigned next = (unsigned)(s->pos + 1);
   if( s->pos < 0 )
     next = 0;
   if( next >= steps ) {
@@ -876,6 +914,13 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t 
     next = 0;
   }
   s->pos = (int16_t)next;
+}
+
+/* the step s->pos starts on grid tick g; tick = current tick */
+static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t tick,
+                     gen_event_t *events, int count, int max_events)
+{
+  unsigned next = (unsigned)s->pos;
 
   if( !gen_is_pulse(t, (uint8_t)next) )
     return count;
@@ -959,12 +1004,23 @@ static int repeat_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_
   return count;
 }
 
+/* parameters that play now: with the overrides of the current cycle */
+static const gen_track_t *effective(const gen_track_t *t, const gen_cycles_t *c,
+                                    const gen_state_t *s, gen_track_t *buf)
+{
+  if( c && gen_cycle_apply(t, c, gen_cycle_current(c, s), buf) )
+    return buf;
+  return t;
+}
+
 #define MAX_CATCH_UP (16 * GEN_PPQN) /* grid ticks processed in one call at most */
 
-int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
-             gen_event_t *events, int max_events)
+int gen_tick_cycles(const gen_track_t *t, const gen_cycles_t *c, gen_state_t *s,
+                    uint32_t tick, gen_event_t *events, int max_events)
 {
-  uint32_t target = tick + gen_lookahead(t);
+  gen_track_t buf;
+  const gen_track_t *e = effective(t, c, s, &buf);
+  uint32_t target = tick + gen_lookahead(e);
   int count = 0;
 
   if( max_events < 0 )
@@ -975,11 +1031,378 @@ int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
   /* the lookahead may have shrunk: then the grid is ahead and waits */
   while( (int32_t)(target - s->grid) >= 0 ) {
     uint32_t g = s->grid++;
-    if( g % gen_division_ticks(t) == 0 )
-      count = step_tick(t, s, g, tick, events, count, max_events);
-    count = repeat_tick(t, s, g, tick, events, count, max_events);
+    if( g % gen_division_ticks(e) == 0 ) {
+      uint32_t loops = s->loops;
+      advance(e, s);
+      if( c && s->loops != loops )
+        e = effective(t, c, s, &buf); /* the next cycle starts */
+      if( !(c && gen_cycle_muted(c, gen_cycle_current(c, s))) )
+        count = step_tick(e, s, g, tick, events, count, max_events);
+    }
+    count = repeat_tick(e, s, g, tick, events, count, max_events);
   }
   return count;
+}
+
+int gen_tick(const gen_track_t *t, gen_state_t *s, uint32_t tick,
+             gen_event_t *events, int max_events)
+{
+  return gen_tick_cycles(t, NULL, s, tick, events, max_events);
+}
+
+/* ---- parameters by ID ---- */
+
+const char *gen_param_name(uint8_t id)
+{
+  if( id < GEN_P_PITCH0 )
+    return param_info[id].name;
+  if( id < GEN_P_COUNT )
+    return pitch_names[id - GEN_P_PITCH0];
+  return "?";
+}
+
+void gen_param_range(uint8_t id, int *min, int *max)
+{
+  if( id < GEN_P_PITCH0 ) {
+    *min = param_info[id].min;
+    *max = param_info[id].max;
+  } else {
+    *min = 0;
+    *max = 127;
+  }
+}
+
+int gen_param_get(const gen_track_t *t, uint8_t id)
+{
+  switch( id ) {
+  case GEN_P_STEPS:        return t->steps;
+  case GEN_P_PULSES:       return t->pulses;
+  case GEN_P_ROTATE:       return t->rotate;
+  case GEN_P_DIVISION:     return t->division;
+  case GEN_P_VELOCITY:     return t->velocity;
+  case GEN_P_SUSTAIN:      return t->sustain;
+  case GEN_P_SCALE:        return t->scale;
+  case GEN_P_ROOT:         return t->root;
+  case GEN_P_TRANSPOSE:    return t->transpose;
+  case GEN_P_STYLE:        return t->style;
+  case GEN_P_FLAGS:        return t->flags;
+  case GEN_P_VOICING:      return t->voicing;
+  case GEN_P_REPEATS:      return t->repeats;
+  case GEN_P_REP_DIVISION: return t->rep_division;
+  case GEN_P_RAMP:         return t->ramp;
+  case GEN_P_PACE:         return t->pace;
+  case GEN_P_PHRASE:       return t->phrase;
+  case GEN_P_RANGE:        return t->range;
+  case GEN_P_PHRASE_BARS:  return t->phrase_bars;
+  case GEN_P_GROOVE:       return t->groove;
+  case GEN_P_ACCENT:       return t->accent;
+  case GEN_P_GROOVE_BARS:  return t->groove_bars;
+  case GEN_P_TIMING:       return t->timing;
+  case GEN_P_TIMING_MULT:  return t->timing_mult;
+  case GEN_P_DELAY:        return t->delay;
+  case GEN_P_PROBABILITY:  return t->probability;
+  case GEN_P_PROB_PHASE:   return t->prob_phase;
+  case GEN_P_NUM_PITCHES:  return t->num_pitches;
+  default:
+    if( id >= GEN_P_PITCH0 && id < GEN_P_COUNT )
+      return t->pitches[id - GEN_P_PITCH0];
+    return 0;
+  }
+}
+
+void gen_param_set(gen_track_t *t, uint8_t id, int value)
+{
+  int min, max;
+  if( id >= GEN_P_COUNT )
+    return;
+  gen_param_range(id, &min, &max);
+  if( value < min ) value = min;
+  if( value > max ) value = max;
+
+  switch( id ) {
+  case GEN_P_STEPS:        t->steps = (uint8_t)value; break;
+  case GEN_P_PULSES:       t->pulses = (uint8_t)value; break;
+  case GEN_P_ROTATE:       t->rotate = (uint8_t)value; break;
+  case GEN_P_DIVISION:     t->division = (uint8_t)value; break;
+  case GEN_P_VELOCITY:     t->velocity = (uint8_t)value; break;
+  case GEN_P_SUSTAIN:      t->sustain = (uint8_t)value; break;
+  case GEN_P_SCALE:        t->scale = (uint8_t)value; break;
+  case GEN_P_ROOT:         t->root = (uint8_t)value; break;
+  case GEN_P_TRANSPOSE:    t->transpose = (int8_t)value; break;
+  case GEN_P_STYLE:        t->style = (uint8_t)value; break;
+  case GEN_P_FLAGS:        t->flags = (uint8_t)value; break;
+  case GEN_P_VOICING:      t->voicing = (int8_t)value; break;
+  case GEN_P_REPEATS:      t->repeats = (uint8_t)value; break;
+  case GEN_P_REP_DIVISION: t->rep_division = (uint8_t)value; break;
+  case GEN_P_RAMP:         t->ramp = (int8_t)value; break;
+  case GEN_P_PACE:         t->pace = (int8_t)value; break;
+  case GEN_P_PHRASE:       t->phrase = (uint8_t)value; break;
+  case GEN_P_RANGE:        t->range = (int8_t)value; break;
+  case GEN_P_PHRASE_BARS:  t->phrase_bars = (uint8_t)value; break;
+  case GEN_P_GROOVE:       t->groove = (uint8_t)value; break;
+  case GEN_P_ACCENT:       t->accent = (int8_t)value; break;
+  case GEN_P_GROOVE_BARS:  t->groove_bars = (uint8_t)value; break;
+  case GEN_P_TIMING:       t->timing = (int8_t)value; break;
+  case GEN_P_TIMING_MULT:  t->timing_mult = (uint8_t)value; break;
+  case GEN_P_DELAY:        t->delay = (int8_t)value; break;
+  case GEN_P_PROBABILITY:  t->probability = (int8_t)value; break;
+  case GEN_P_PROB_PHASE:   t->prob_phase = (uint8_t)value; break;
+  case GEN_P_NUM_PITCHES:  t->num_pitches = (uint8_t)value; break;
+  default:
+    t->pitches[id - GEN_P_PITCH0] = (uint8_t)value;
+    break;
+  }
+}
+
+/* ---- cycles ---- */
+
+static int is_pitch_param(uint8_t id)
+{
+  return id == GEN_P_NUM_PITCHES || (id >= GEN_P_PITCH0 && id < GEN_P_COUNT);
+}
+
+static int decode(uint8_t id, uint8_t v)
+{
+  return (id < GEN_P_PITCH0 && param_info[id].is_signed) ? (int8_t)v : v;
+}
+
+void gen_cycles_init(gen_cycles_t *c)
+{
+  memset(c, 0, sizeof(*c));
+  c->version = GEN_CYCLES_VERSION;
+  c->num_cycles = GEN_DEFAULT_CYCLES;
+}
+
+void gen_cycles_sanitize(gen_cycles_t *c)
+{
+  int i, out = 0;
+  if( c->version != GEN_CYCLES_VERSION ) {
+    gen_cycles_init(c);
+    return;
+  }
+  c->num_cycles = clamp_u8(c->num_cycles, 1, GEN_MAX_CYCLES);
+  if( c->count > GEN_MAX_CYCLE_EDITS )
+    c->count = GEN_MAX_CYCLE_EDITS;
+  for(i = 0; i < c->count; ++i) {
+    if( c->edit[i][0] >= GEN_MAX_CYCLES || c->edit[i][1] >= GEN_P_COUNT )
+      continue;
+    if( out != i )
+      memcpy(c->edit[out], c->edit[i], 3);
+    ++out;
+  }
+  c->count = (uint8_t)out;
+}
+
+uint8_t gen_cycle_current(const gen_cycles_t *c, const gen_state_t *s)
+{
+  uint32_t n = c->num_cycles < 1 ? 1 : (c->num_cycles > GEN_MAX_CYCLES ? GEN_MAX_CYCLES : c->num_cycles);
+  return (uint8_t)(s->loops % n);
+}
+
+int gen_cycle_muted(const gen_cycles_t *c, uint8_t slot)
+{
+  return slot < GEN_MAX_CYCLES && ((c->mute[slot / 8] >> (slot % 8)) & 1);
+}
+
+void gen_cycle_mute(gen_cycles_t *c, uint8_t slot, int mute)
+{
+  if( slot >= GEN_MAX_CYCLES )
+    return;
+  if( mute )
+    c->mute[slot / 8] = (uint8_t)(c->mute[slot / 8] | (1u << (slot % 8)));
+  else
+    c->mute[slot / 8] = (uint8_t)(c->mute[slot / 8] & ~(1u << (slot % 8)));
+}
+
+static int find(const gen_cycles_t *c, uint8_t slot, uint8_t id)
+{
+  int i, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
+  for(i = 0; i < n; ++i)
+    if( c->edit[i][0] == slot && c->edit[i][1] == id )
+      return i;
+  return -1;
+}
+
+int gen_cycle_get(const gen_cycles_t *c, uint8_t slot, uint8_t id, int *value)
+{
+  int i = find(c, slot, id);
+  if( i < 0 || id >= GEN_P_COUNT )
+    return 0;
+  *value = decode(id, c->edit[i][2]);
+  return 1;
+}
+
+int gen_cycle_set(gen_cycles_t *c, uint8_t slot, uint8_t id, int value)
+{
+  int i, min, max;
+  if( slot >= GEN_MAX_CYCLES || id >= GEN_P_COUNT )
+    return -1;
+  gen_param_range(id, &min, &max);
+  if( value < min ) value = min;
+  if( value > max ) value = max;
+  i = find(c, slot, id);
+  if( i < 0 ) {
+    if( c->count >= GEN_MAX_CYCLE_EDITS )
+      return -1;
+    i = c->count++;
+    c->edit[i][0] = slot;
+    c->edit[i][1] = id;
+  }
+  c->edit[i][2] = (uint8_t)value;
+  return 0;
+}
+
+static void remove_at(gen_cycles_t *c, int i)
+{
+  int n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
+  if( i < 0 || i >= n )
+    return;
+  for(; i < n - 1; ++i)
+    memcpy(c->edit[i], c->edit[i+1], 3);
+  c->count = (uint8_t)(n - 1);
+}
+
+void gen_cycle_unset(gen_cycles_t *c, uint8_t slot, uint8_t id)
+{
+  remove_at(c, find(c, slot, id));
+}
+
+int gen_cycle_edits(const gen_cycles_t *c, uint8_t slot)
+{
+  int i, k = 0, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
+  for(i = 0; i < n; ++i)
+    k += c->edit[i][0] == slot;
+  return k;
+}
+
+void gen_cycle_clear(gen_cycles_t *c, uint8_t slot)
+{
+  int i;
+  for(i = (int)c->count - 1; i >= 0; --i)
+    if( i < GEN_MAX_CYCLE_EDITS && c->edit[i][0] == slot )
+      remove_at(c, i);
+}
+
+void gen_cycle_clear_param(gen_cycles_t *c, uint8_t id)
+{
+  int i;
+  for(i = (int)c->count - 1; i >= 0; --i) {
+    uint8_t e;
+    if( i >= GEN_MAX_CYCLE_EDITS )
+      continue;
+    e = c->edit[i][1];
+    if( e == id || (is_pitch_param(id) && is_pitch_param(e)) )
+      remove_at(c, i);
+  }
+}
+
+int gen_cycle_copy(gen_cycles_t *c, uint8_t from, uint8_t to)
+{
+  int i, n, src, dst;
+  if( from >= GEN_MAX_CYCLES || to >= GEN_MAX_CYCLES )
+    return -1;
+  if( from == to )
+    return 0;
+  src = gen_cycle_edits(c, from);
+  dst = gen_cycle_edits(c, to);
+  if( c->count - dst + src > GEN_MAX_CYCLE_EDITS )
+    return -1;
+  gen_cycle_clear(c, to);
+  n = c->count;
+  for(i = 0; i < n; ++i)
+    if( c->edit[i][0] == from ) {
+      c->edit[c->count][0] = to;
+      c->edit[c->count][1] = c->edit[i][1];
+      c->edit[c->count][2] = c->edit[i][2];
+      ++c->count;
+    }
+  return 0;
+}
+
+int gen_cycle_apply(const gen_track_t *t, const gen_cycles_t *c, uint8_t slot,
+                    gen_track_t *out)
+{
+  int i, any = 0, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
+
+  for(i = 0; i < n; ++i) {
+    uint8_t id = c->edit[i][1];
+    if( c->edit[i][0] != slot || id >= GEN_P_COUNT )
+      continue;
+    if( !any ) {
+      *out = *t;
+      any = 1;
+    }
+    gen_param_set(out, id, decode(id, c->edit[i][2]));
+  }
+  if( !any ) {
+    *out = *t;
+    return 0;
+  }
+  gen_track_sanitize(out);
+  return 1;
+}
+
+static int pitches_equal(const gen_track_t *a, const gen_track_t *b)
+{
+  return a->num_pitches == b->num_pitches &&
+    memcmp(a->pitches, b->pitches, sizeof(a->pitches)) == 0;
+}
+
+int gen_cycle_store(gen_cycles_t *c, uint8_t slot, const gen_track_t *t,
+                    const gen_track_t *before, const gen_track_t *after)
+{
+  uint8_t id;
+  int err = 0;
+
+  for(id = 0; id < GEN_P_NUM_PITCHES; ++id) {
+    int v = gen_param_get(after, id);
+    if( v == gen_param_get(before, id) )
+      continue;
+    if( v == gen_param_get(t, id) )
+      gen_cycle_unset(c, slot, id);
+    else if( gen_cycle_set(c, slot, id, v) < 0 )
+      err = -1;
+  }
+
+  if( !pitches_equal(before, after) ) {
+    if( pitches_equal(after, t) ) {
+      for(id = GEN_P_NUM_PITCHES; id < GEN_P_COUNT; ++id)
+        gen_cycle_unset(c, slot, id);
+    } else {
+      for(id = GEN_P_NUM_PITCHES; id < GEN_P_COUNT; ++id)
+        if( gen_cycle_set(c, slot, id, gen_param_get(after, id)) < 0 )
+          err = -1;
+    }
+  }
+  return err;
+}
+
+void gen_cycles_follow(gen_cycles_t *c, const gen_track_t *before,
+                       const gen_track_t *after)
+{
+  int i, n = c->count > GEN_MAX_CYCLE_EDITS ? GEN_MAX_CYCLE_EDITS : c->count;
+
+  for(i = 0; i < n; ++i) {
+    uint8_t id = c->edit[i][1];
+    int old, now, v, min, max;
+    if( id >= GEN_P_NUM_PITCHES )
+      continue; /* pitch menu overrides stay */
+    old = gen_param_get(before, id);
+    now = gen_param_get(after, id);
+    if( old == now )
+      continue;
+    v = decode(id, c->edit[i][2]);
+    if( id == GEN_P_FLAGS ) {
+      int changed = old ^ now;  /* toggled bits follow */
+      v = (v & ~changed) | (now & changed);
+    } else {
+      v += now - old;
+    }
+    gen_param_range(id, &min, &max);
+    if( v < min ) v = min;
+    if( v > max ) v = max;
+    c->edit[i][2] = (uint8_t)v;
+  }
 }
 
 /* ---- storage ---- */

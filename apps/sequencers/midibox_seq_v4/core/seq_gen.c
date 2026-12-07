@@ -100,6 +100,55 @@ s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt)
 }
 
 
+// the libgen block must end before the cycles
+typedef char seq_gen_storage_check[(2 + GEN_PACKED_SIZE <= SEQ_GEN_CYCLES_OFFSET &&
+				    SEQ_GEN_STORAGE_SIZE <= sizeof(seq_par_layer_value[0])) ? 1 : -1];
+
+// cycles in the parameter layer memory, NULL if there are none
+static const gen_cycles_t *CyclesPtr(u8 track)
+{
+  const u8 *mem = (const u8 *)&seq_par_layer_value[track][SEQ_GEN_CYCLES_OFFSET];
+  if( mem[0] != SEQ_GEN_STORAGE_MAGIC0 || mem[1] != SEQ_GEN_CYCLES_MAGIC1 )
+    return NULL;
+  return (const gen_cycles_t *)&mem[2]; // only bytes: no alignment needed
+}
+
+s32 SEQ_GEN_CyclesGet(u8 track, gen_cycles_t *c)
+{
+  const gen_cycles_t *p = (track < SEQ_CORE_NUM_TRACKS) ? CyclesPtr(track) : NULL;
+  if( !p ) {
+    gen_cycles_init(c);
+    return 0;
+  }
+  memcpy(c, p, sizeof(gen_cycles_t));
+  gen_cycles_sanitize(c);
+  return 1;
+}
+
+s32 SEQ_GEN_CyclesSet(u8 track, const gen_cycles_t *c)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+
+  u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_CYCLES_OFFSET];
+  MIOS32_IRQ_Disable();
+  mem[0] = SEQ_GEN_STORAGE_MAGIC0;
+  mem[1] = SEQ_GEN_CYCLES_MAGIC1;
+  memcpy(&mem[2], c, sizeof(gen_cycles_t));
+  MIOS32_IRQ_Enable();
+
+  return 0; // no error
+}
+
+s32 SEQ_GEN_CycleCurrentGet(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return 0;
+  const gen_cycles_t *c = CyclesPtr(track);
+  return c ? gen_cycle_current(c, &gen_state[track]) : 0;
+}
+
+
 /////////////////////////////////////////////////////////////////////////////
 // Playback position
 /////////////////////////////////////////////////////////////////////////////
@@ -172,7 +221,7 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
   gen_event_t events[SEQ_GEN_MAX_EVENTS];
   s16 prev_pos = s->pos;
   gen_last_tick[track] = rel_tick / TICKS_PER_GEN_TICK;
-  int num_events = gen_tick(&gt, s, gen_last_tick[track], events, SEQ_GEN_MAX_EVENTS);
+  int num_events = gen_tick_cycles(&gt, CyclesPtr(track), s, gen_last_tick[track], events, SEQ_GEN_MAX_EVENTS);
 
   if( s->pos != prev_pos ) {
     t->step = (u8)s->pos; // for the UI (step LEDs, track position)
