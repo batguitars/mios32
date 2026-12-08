@@ -239,6 +239,30 @@ with the track in the pattern bank.
   in use; the selected one flashes. The right LCD shows the lane (0-9).
 
 
++ BLM
+
+  On the 16x4 BLM (and on a BLM16x16+X in Tracks mode), a row whose track
+  is a Gen track shows the Gen pulses of the current step view (green) and
+  the playhead (red). The rows of the other tracks show their steps as
+  usual. While playing, a row shows the pulses of the cycle that plays
+  now; the track shown on the Gen page shows what the page edits (cycle
+  slot or locked step).
+
+  Pressing a pad of a Gen row adds or removes a manual pulse, on any page.
+  16x4 BLM only: on the Gen page in the Rhythm and Cycle view (and while
+  ALL or SELECT is held) the pads act as the GP buttons of the row's track
+  instead, so the step modes (Lock, Retr., Clear) and the cycle actions
+  work there. With BLM_BUTTONS_NO_UI 1 in MBSEQ_HW.V4, and on the
+  BLM16x16+X, the pads always toggle pulses.
+
+  On the Gen page in the Cycle view or with ALL, the rows show the cycle
+  slots of their tracks: green = slots in use (muted slots dark), red =
+  the slot playing now; the edited slot of the shown track flashes.
+
+  Gen CC tracks: their rows stay dark (no pulses) except in the cycle
+  display.
+
+
 + Gen CC tracks
 
   A Gen CC track sends controller values instead of notes; the Gen page
@@ -266,5 +290,4 @@ with the track in the pattern bank.
 + Not yet / open
 
   - Not tested on hardware yet (only in the Linux emulator).
-  - No BLM view.
   - Per-step locks of CC values; FX pass-through without pulses.

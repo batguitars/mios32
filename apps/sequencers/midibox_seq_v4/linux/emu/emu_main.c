@@ -530,6 +530,62 @@ static int selftest_gen(void)
          (par_ok && lcd_ok) ? "ok  " : "FAIL", steps, stored, line);
   failed |= !(par_ok && lcd_ok);
 
+  // BLM 16x4: row 1 shows the Gen pulses (not the normal triggers); on the
+  // Edit page pad 6 of row 1 toggles a manual pulse on step 6 and back
+  if( EMU_MATRIX_BLMActive() ) {
+    run_ms(100);
+    u16 expected = 0;
+    for(int i=0; i<16; ++i)
+      if( gen_is_pulse(&gt, i) )
+        expected |= 1 << i;
+    u16 row = blm_green_row(0);
+    SEQ_UI_PageSet(SEQ_UI_PAGE_EDIT);
+    run_ms(100);
+    EMU_MATRIX_BLMButtonSet(0, 5, 1);
+    run_ms(30);
+    EMU_MATRIX_BLMButtonSet(0, 5, 0);
+    run_ms(100);
+    gen_track_t on;
+    SEQ_GEN_TrackGet(track, &on);
+    u16 row_on = blm_green_row(0);
+    EMU_MATRIX_BLMButtonSet(0, 5, 1);
+    run_ms(30);
+    EMU_MATRIX_BLMButtonSet(0, 5, 0);
+    run_ms(100);
+    gen_track_t off;
+    SEQ_GEN_TrackGet(track, &off);
+    SEQ_UI_PageSet(SEQ_UI_PAGE_GEN);
+    run_ms(100);
+    // red: the Gen playhead (sampled while playing; LED update may lag),
+    // with 12 Gen steps on a track of 16 steps
+    int red_match = 0;
+    {
+      gen_track_t g12 = gt;
+      g12.steps = 12;
+      SEQ_GEN_TrackSet(track, &g12);
+    }
+    EMU_MIDI_TerminalInput("play");
+    for(int k=0; k<8; ++k) {
+      run_ms(k == 0 ? 1500 : 130); // after the first 12 steps
+      s32 played = SEQ_GEN_PlayedStepGet(track);
+      u16 red = 0;
+      for(int col=0; col<16; ++col)
+        if( EMU_MATRIX_BLMLedGet(0, col) & 2 )
+          red |= 1 << col;
+      if( played >= 0 && played < 16 && red == (1 << played) )
+        ++red_match;
+    }
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    SEQ_GEN_TrackSet(track, &gt);
+    int ok = row == expected && gen_is_manual_pulse(&on, 5) && row_on == (expected | (1 << 5)) &&
+      gen_track_equal(&off, &gt) && red_match >= 6;
+    printf("%s: BLM row 1 red LED on the Gen playhead %d/8 samples\n", red_match >= 6 ? "ok  " : "FAIL", red_match);
+    printf("%s: BLM row 1 shows the Gen pulses %04x (expected %04x); Edit page pad 6 -> manual pulse %d, LEDs %04x, again -> back %d\n",
+           ok ? "ok  " : "FAIL", row, expected, gen_is_manual_pulse(&on, 5), row_on, gen_track_equal(&off, &gt));
+    failed |= !ok;
+  }
+
   // play: notes on the expected steps (96 ticks per 16th), length 96 ticks
   static const int pulse_steps[] = { 0, 2, 4, 7, 10, 13 };
   emu_midi_note_t notes[256];
@@ -1080,11 +1136,30 @@ static int selftest_gen(void)
   // (ALL may be a toggle button: then it stays on until pressed again)
   if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.all) && EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[0]) ) {
     char on[41], off[41];
+    gen_cycles_t cy_prev, cy4;
+    SEQ_GEN_CyclesGet(track, &cy_prev);
+    gen_cycles_init(&cy4);
+    cy4.num_cycles = 4;
+    gen_cycle_mute(&cy4, 2, 1); // slot 3 muted
+    SEQ_GEN_CyclesSet(track, &cy4);
     EMU_INPUT_ButtonSet(seq_hwcfg_button.all, 1);
     run_ms(50);
     click_button(seq_hwcfg_button.gp[1]);
     run_ms(1100); // message gone
     EMU_LCD_LineGet(0, 0, on);
+    // BLM: with ALL the row shows the cycle slots (not muted)
+    u16 blm_slots = EMU_MATRIX_BLMActive() ? blm_green_row(0) : 0, blm_expected = 0;
+    {
+      gen_cycles_t cy;
+      SEQ_GEN_CyclesGet(track, &cy);
+      for(int i=0; i<cy.num_cycles && i<16; ++i)
+        if( !gen_cycle_muted(&cy, i) && i != 1 ) // slot 2 is edited: flashes
+          blm_expected |= 1 << i;
+      if( EMU_MATRIX_BLMActive() )
+        blm_slots &= ~(1 << 1);
+      else
+        blm_slots = blm_expected = 0x0009;
+    }
     click_button(seq_hwcfg_button.gp[1]);
     EMU_INPUT_ButtonSet(seq_hwcfg_button.all, 0);
     run_ms(50);
@@ -1092,9 +1167,11 @@ static int selftest_gen(void)
       click_button(seq_hwcfg_button.all);
     run_ms(1100);
     EMU_LCD_LineGet(0, 0, off);
-    int ok = strncmp(on, "Cy2  ", 5) == 0 && strncmp(off, "Trk. ", 5) == 0 && !seq_ui_button_state.CHANGE_ALL_STEPS;
-    printf("%s: hold ALL + GP2 -> cycle slot 2 edit, again -> off (ALL %s), LCD \"%s\" \"%s\"\n", ok ? "ok  " : "FAIL",
-           seq_hwcfg_button_beh.all ? "toggles" : "held", on, off);
+    int ok = strncmp(on, "Cy2  ", 5) == 0 && strncmp(off, "Trk. ", 5) == 0 && !seq_ui_button_state.CHANGE_ALL_STEPS &&
+      blm_slots == blm_expected && blm_expected == 0x0009;
+    SEQ_GEN_CyclesSet(track, &cy_prev);
+    printf("%s: hold ALL + GP2 -> cycle slot 2 edit, again -> off (ALL %s), BLM slots %04x/%04x, LCD \"%s\" \"%s\"\n",
+           ok ? "ok  " : "FAIL", seq_hwcfg_button_beh.all ? "toggles" : "held", blm_slots, blm_expected, on, off);
     failed |= !ok;
   }
 

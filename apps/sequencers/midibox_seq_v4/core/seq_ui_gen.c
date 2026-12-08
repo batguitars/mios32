@@ -8,6 +8,12 @@
  * Hold ALL (or ALL toggled on) + GP button N: edit cycle slot N from any
  * view (again: back to the track's own values).
  *
+ * BLM (16x4, BLM16x16+X track mode): rows of Gen tracks show their pulses
+ * (green) and the playhead (red), and a pad toggles a pulse, on any page.
+ * On this page in the Rhythm and Cycle view (and with ALL or SELECT held)
+ * the pads act as the GP buttons; in the Cycle view or with ALL the rows
+ * show the cycle slots (muted slots off) and the playing slot.
+ *
  * Temp: hold LIVE on this page, edit, release LIVE: the Gen data of all Gen
  * tracks is restored ("Tmp." instead of "Trk."). SELECT while LIVE is held
  * keeps the changes. Not restored on tracks whose pattern changed.
@@ -459,6 +465,37 @@ static void ShownTrackGet(u8 track, gen_track_t *gt)
     gen_track_t base = *gt;
     SEQ_GEN_CyclesGet(track, &c);
     gen_cycle_apply(&base, &c, (u8)edit_cycle, gt);
+  }
+}
+
+// manual pulses are the same in all cycles and steps: toggled on the shown
+// parameters, stored in the track
+static void TogglePulse(u8 track, const gen_track_t *shown, u8 step)
+{
+  gen_track_t gt = *shown, base;
+  gen_toggle_step(&gt, step);
+  SEQ_GEN_TrackGet(track, &base);
+  base.add_mask = gt.add_mask;
+  base.del_mask = gt.del_mask;
+  SEQ_GEN_TrackSet(track, &base);
+}
+
+// what a BLM row shows: the visible track as on the page (edited slot or
+// step), the others with the cycle playing now
+static void BlmTrackGet(u8 track, gen_track_t *gt)
+{
+  if( ui_page == SEQ_UI_PAGE_GEN && track == SEQ_UI_VisibleTrackGet() ) {
+    ShownTrackGet(track, gt);
+    return;
+  }
+  SEQ_GEN_TrackGet(track, gt);
+  if( SEQ_BPM_IsRunning() ) {
+    gen_cycles_t c;
+    SEQ_GEN_CyclesGet(track, &c);
+    if( c.num_cycles > 1 ) {
+      gen_track_t base = *gt;
+      gen_cycle_apply(&base, &c, (u8)SEQ_GEN_CycleCurrentGet(track), gt);
+    }
   }
 }
 
@@ -1116,7 +1153,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     }
 
     // toggle the pulse on this step of the visible track
-    gen_track_t gt, base;
+    gen_track_t gt;
     ShownTrackGet(visible_track, &gt);
     u16 step = ViewOffset() + (u16)button;
     if( step >= gt.steps )
@@ -1142,13 +1179,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
       }
     }
 
-    // manual pulses are the same in all cycles and steps: toggled on the
-    // shown parameters, stored in the track
-    gen_toggle_step(&gt, (u8)step);
-    SEQ_GEN_TrackGet(visible_track, &base);
-    base.add_mask = gt.add_mask;
-    base.del_mask = gt.del_mask;
-    SEQ_GEN_TrackSet(visible_track, &base);
+    TogglePulse(visible_track, &gt, (u8)step);
     return 1;
   }
 
@@ -1896,6 +1927,112 @@ static s32 LCD_Handler(u8 high_prio)
   }
 
   return 0; // no error
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// BLM rows of Gen tracks (called from seq_ui.c and seq_blm.c)
+/////////////////////////////////////////////////////////////////////////////
+
+// the rows show cycle slots: Gen page in the Cycle view or with ALL
+static u8 BlmCycles(void)
+{
+  return ui_page == SEQ_UI_PAGE_GEN && (view == VIEW_CYCLE || seq_ui_button_state.CHANGE_ALL_STEPS);
+}
+
+// LEDs of a BLM row (16 steps of the current step view, or 16 cycle
+// slots). Returns 0 if the track is no Gen track (normal LEDs).
+static s32 BlmLeds(u8 track, u16 *green, u16 *red)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS || !IsGenTrack(track) )
+    return 0;
+
+  u8 running = SEQ_BPM_IsRunning();
+  *green = 0;
+  *red = 0;
+
+  if( BlmCycles() ) {
+    // slots in use and not muted; the playing slot red; the edited slot of
+    // the visible track flashes
+    gen_cycles_t c;
+    SEQ_GEN_CyclesGet(track, &c);
+    int slot;
+    for(slot=0; slot<c.num_cycles && slot<16; ++slot)
+      if( !gen_cycle_muted(&c, (u8)slot) )
+	*green |= 1 << slot;
+    if( track == SEQ_UI_VisibleTrackGet() && edit_cycle >= 0 && ui_cursor_flash )
+      *green ^= 1 << edit_cycle;
+    if( running )
+      *red = 1 << (SEQ_GEN_CycleCurrentGet(track) & 0xf);
+    return 1;
+  }
+
+  if( GenKind(track) == GEN_KIND_CC )
+    return 1; // no pulses
+
+  gen_track_t gt;
+  BlmTrackGet(track, &gt);
+  u16 offset = ViewOffset();
+  int i;
+  for(i=0; i<16; ++i) {
+    u16 step = offset + i;
+    if( step < gt.steps && gen_is_pulse(&gt, (u8)step) )
+      *green |= 1 << i;
+  }
+  s32 played = SEQ_GEN_PlayedStepGet(track);
+  if( running && played >= offset && played < offset + 16 && played < gt.steps )
+    *red = 1 << (played - offset);
+  return 1;
+}
+
+// computed by SEQ_UI_GEN_BlmUpdate() (low priority LED handler), read by
+// the 1 mS LED handler
+static u16 blm_green[SEQ_CORE_NUM_TRACKS], blm_red[SEQ_CORE_NUM_TRACKS];
+static u16 blm_gen_tracks;
+
+s32 SEQ_UI_GEN_BlmUpdate(void)
+{
+  u16 gen_tracks = 0;
+  u8 track;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track)
+    if( BlmLeds(track, &blm_green[track], &blm_red[track]) )
+      gen_tracks |= 1 << track;
+  blm_gen_tracks = gen_tracks;
+  return 0;
+}
+
+// returns 0 if the track is no Gen track (normal LEDs)
+s32 SEQ_UI_GEN_BlmLeds(u8 track, u16 *green, u16 *red)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS || !(blm_gen_tracks & (1 << track)) )
+    return 0;
+  *green = blm_green[track];
+  *red = blm_red[track];
+  return 1;
+}
+
+// a BLM pad of a Gen track row (the track is already selected). no_ui: the
+// pads always edit steps (BLM_BUTTONS_NO_UI). Returns -1 if not handled
+// here: no Gen track, or the Gen page takes it as a GP button.
+s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS || !IsGenTrack(track) || pin >= 16 )
+    return -1;
+
+  if( !no_ui && ui_page == SEQ_UI_PAGE_GEN &&
+      (CcView() || view == VIEW_RHYTHM || view == VIEW_CYCLE || select_held ||
+       seq_ui_button_state.CHANGE_ALL_STEPS) )
+    return -1; // the page's GP button: step modes, cycle actions, views
+
+  if( depressed || GenKind(track) == GEN_KIND_CC )
+    return 0;
+
+  gen_track_t gt;
+  BlmTrackGet(track, &gt);
+  u16 step = ViewOffset() + pin;
+  if( step < gt.steps )
+    TogglePulse(track, &gt, (u8)step);
+  return 0;
 }
 
 

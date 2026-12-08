@@ -2708,6 +2708,12 @@ s32 SEQ_UI_BLM_Button_Handler(u32 row, u32 pin, u32 pin_value)
   // request display update
   seq_ui_display_update_req = 1;
 
+  // Gen track: the pad toggles a pulse (unless the Gen page takes it)
+  if( SEQ_UI_GEN_BlmButton(row + 4*ui_selected_group, pin, pin_value, seq_hwcfg_blm.buttons_no_ui) >= 0 ) {
+    ui_cursor_flash_ctr = ui_cursor_flash_overrun_ctr = 0;
+    return 0;
+  }
+
   // emulate general purpose button
   if( seq_hwcfg_blm.buttons_no_ui ) {
     s32 status = SEQ_UI_EDIT_Button_Handler(pin, pin_value);
@@ -3428,6 +3434,7 @@ s32 SEQ_UI_LED_Handler(void)
   }
 
   // update BLM LEDs
+  SEQ_UI_GEN_BlmUpdate(); // Gen rows of the BLMs
   SEQ_BLM_LED_Update();
 
   // send LED changes in remote server mode
@@ -3592,6 +3599,15 @@ s32 SEQ_UI_LED_Handler_Periodic()
       // Prepare Green LEDs (triggers)
       // re-used from BLM_SCALAR code
       u16 green_pattern = blm_scalar_master_leds_green[track];
+
+      // Gen track: pulses and Gen playhead (or cycle slots)
+      {
+	u16 gen_green, gen_red;
+	if( SEQ_UI_GEN_BlmLeds(track, &gen_green, &gen_red) ) {
+	  green_pattern = gen_green;
+	  pos_marker_mask = gen_red;
+	}
+      }
 
       // Red LEDs (position marker)
       if( seq_hwcfg_blm.dout_duocolour ) {
