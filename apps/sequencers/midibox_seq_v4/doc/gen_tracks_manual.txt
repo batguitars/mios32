@@ -3,8 +3,9 @@
  GEN TRACKS
 ++++++++++++++++++++
 
-Status: first draft (2026-12-08), branch feature/gen-track. Not yet tested
-on hardware. Open items are listed at the end.
+Status: draft (2026-12-08), branch feature/gen-track. Tested in the Linux
+emulator only; the hardware test is next. Open items are listed at the
+end.
 
 
 A Gen track does not play programmed steps. It is described by a small set
@@ -336,5 +337,8 @@ from a V4+ pattern stays silent there.
 
 + Not yet / open
 
-  - Not tested on hardware yet (only in the Linux emulator).
+  - Not tested on hardware yet (only in the Linux emulator). CPU load: an
+    estimate from the libgen benchmark gives a few percent for busy tracks;
+    the MIDI port is the limit first.
   - FX pass-through without pulses.
+  - Random channel lane (a T-1 target, not in libgen yet).
