@@ -68,6 +68,8 @@ with the track in the pattern bank.
                   still held to keep the changes instead. Tracks whose
                   pattern was changed meanwhile are not restored. On other
                   pages LIVE switches live forwarding as usual.
+                  Temp needs 14.5 KB RAM: only on the V4+ (STM32F4 core).
+                  On the LPC17 core LIVE keeps its normal function here.
   COPY/PASTE/CLEAR  as on other pages: the whole track. PASTE takes all
                   Gen data along when the destination is a Gen track. With
                   the Options page item "Paste and Clear button will

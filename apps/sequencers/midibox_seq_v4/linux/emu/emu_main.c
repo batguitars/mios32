@@ -1130,6 +1130,36 @@ static int selftest_gen(void)
     printf("%s: hold SELECT + GP3 -> voice view, + GP1 -> rhythm view, LCD \"%s\" \"%s\"\n",
            ok ? "ok  " : "FAIL", held, voice);
     failed |= !ok;
+
+    // SELECT released while a Gen CC track is visible (track 2): the hold
+    // ends anyway; back on track 1 the rhythm view, not the view list
+    static u8 save_par2[SEQ_PAR_MAX_BYTES];
+    const u8 cc_track = 1;
+    memcpy(save_par2, seq_par_layer_value[cc_track], sizeof(save_par2));
+    u8 save_mode2 = SEQ_CC_Get(cc_track, SEQ_CC_MODE);
+    SEQ_CC_Set(cc_track, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Gen);
+    gen_track_t cc;
+    gen_track_init(&cc);
+    cc.kind = GEN_KIND_CC;
+    SEQ_GEN_TrackSet(cc_track, &cc);
+    u16 sel = ui_selected_tracks;
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 1);
+    run_ms(100);
+    ui_selected_tracks = 1 << cc_track;
+    seq_ui_display_update_req = 1;
+    run_ms(100);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 0);
+    run_ms(100);
+    ui_selected_tracks = sel;
+    seq_ui_display_update_req = 1;
+    run_ms(100);
+    char after[41];
+    EMU_LCD_LineGet(0, 0, after);
+    memcpy(seq_par_layer_value[cc_track], save_par2, sizeof(save_par2));
+    SEQ_CC_Set(cc_track, SEQ_CC_MODE, save_mode2);
+    int rel_ok = strncmp(after, "Trk. Stps", 9) == 0;
+    printf("%s: SELECT released on a Gen CC track: hold ended, LCD \"%s\"\n", rel_ok ? "ok  " : "FAIL", after);
+    failed |= !rel_ok;
   }
 
   // hold ALL + GP2: edit cycle slot 2 from the rhythm view, GP2 again: off
@@ -1395,6 +1425,39 @@ static int selftest_gen(void)
              ok ? "ok  " : "FAIL", clr_all ? "Complete Track" : "Only Steps", mode_b, same_mem, b.pulses, mode_c,
              st_c ? "LEFT" : "gone");
       failed |= !ok;
+    }
+
+    // a normal track (3) whose first two notes look like the Gen header
+    // ('G' 'N' = B4 F#5), pasted with Only Steps onto the Gen track 2: only
+    // its steps are pasted, not a whole Gen block
+    {
+      const u8 src2 = 2;
+      static u8 save_par3[SEQ_PAR_MAX_BYTES];
+      memcpy(save_par3, seq_par_layer_value[src2], sizeof(save_par3));
+      u8 save_mode3 = SEQ_CC_Get(src2, SEQ_CC_MODE);
+      SEQ_CC_Set(src2, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Normal);
+      memset(seq_par_layer_value[src2], 0x33, SEQ_PAR_MAX_BYTES);
+      seq_par_layer_value[src2][0] = SEQ_GEN_STORAGE_MAGIC0;
+      seq_par_layer_value[src2][1] = SEQ_GEN_STORAGE_MAGIC1;
+      seq_core_options.PASTE_CLR_ALL = 0;
+      SEQ_CC_Set(dst, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Gen);
+      gen_track_t g7;
+      gen_track_init(&g7);
+      g7.pulses = 7;
+      SEQ_GEN_TrackSet(dst, &g7);
+      ui_selected_tracks = 1 << src2;
+      SEQ_UI_UTIL_CopyButton(0);
+      SEQ_UI_UTIL_CopyButton(1);
+      ui_selected_tracks = 1 << dst;
+      SEQ_UI_UTIL_PasteButton(0);
+      SEQ_UI_UTIL_PasteButton(1);
+      run_ms(100);
+      int block = memcmp(seq_par_layer_value[dst], seq_par_layer_value[src2], SEQ_GEN_STORAGE_SIZE) == 0;
+      memcpy(seq_par_layer_value[src2], save_par3, sizeof(save_par3));
+      SEQ_CC_Set(src2, SEQ_CC_MODE, save_mode3);
+      printf("%s: PASTE of a normal track with a Gen-like header onto a Gen track: whole block copied %d\n",
+             block ? "FAIL" : "ok  ", block);
+      failed |= block;
     }
 
     seq_core_options.PASTE_CLR_ALL = prev_clr_all;

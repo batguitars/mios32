@@ -930,9 +930,13 @@ static s32 SEQ_UI_Button_JamStep(s32 depressed)
 
 static s32 SEQ_UI_Button_Live(s32 depressed)
 {
-  // Gen page: LIVE = Temp (also the release after leaving the page)
-  if( ui_page == SEQ_UI_PAGE_GEN || SEQ_UI_GEN_TempActive() )
-    return SEQ_UI_GEN_TempButton(depressed);
+  // Gen page: LIVE = Temp (also the release after leaving the page), if
+  // the firmware has it (STM32F4, emulator)
+  if( ui_page == SEQ_UI_PAGE_GEN || SEQ_UI_GEN_TempActive() ) {
+    s32 status = SEQ_UI_GEN_TempButton(depressed);
+    if( status >= 0 )
+      return status;
+  }
 
   if( depressed ) return -1; // ignore when button depressed
 

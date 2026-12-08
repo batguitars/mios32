@@ -240,17 +240,25 @@ static u8 cc_mode = CC_VALUE;    // what the knobs edit in the CC view
 static u8 select_held;           // SELECT held: GP1-8 select the view
 static u8 select_used;           // a view was selected while SELECT was held
 
-// Temp (LIVE held): copy of the Gen data of all tracks. 14.5 KB: in the
-// otherwise unused CCM on the STM32F4 (no DMA access needed).
+// Temp (LIVE held): copy of the Gen data of all tracks, 14.5 KB. Only
+// where there is room: the otherwise unused CCM of the STM32F4 (no DMA
+// access needed), and the emulator. Elsewhere (LPC17: main and AHB RAM are
+// full) LIVE keeps its normal function on this page.
 #if defined(MIOS32_FAMILY_STM32F4xx)
+# define GEN_TEMP 1
 # define TEMP_SECTION __attribute__ ((section (".bss_ccm")))
-#else
+#elif defined(MIOS32_FAMILY_EMULATION)
+# define GEN_TEMP 1
 # define TEMP_SECTION
+#else
+# define GEN_TEMP 0
 #endif
+#if GEN_TEMP
 static u8 TEMP_SECTION temp_buf[SEQ_CORE_NUM_TRACKS][SEQ_GEN_STORAGE_SIZE];
 static u16 temp_tracks;          // tracks to restore on release
 static seq_pattern_t temp_pattern[SEQ_CORE_NUM_GROUPS];
-static u8 temp_held;
+#endif
+static u8 temp_held;             // always 0 without GEN_TEMP
 
 static const char view_names[NUM_VIEWS][6] = {
   "Rhy. ", "Pitch", "Voice", "Phr. ", "Rep. ", "Grv. ", "Cyc. ", "Rnd. "
@@ -1050,6 +1058,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 {
   // SELECT: next view when released without a GP button; held: GP1-8
   // select the view. While LIVE is held (Temp): keep the changes.
+#if GEN_TEMP
   if( button == SEQ_UI_BUTTON_Select && temp_held ) {
     // also in the CC view
     if( !depressed ) {
@@ -1058,20 +1067,23 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     }
     return 1;
   }
-  if( button == SEQ_UI_BUTTON_Select && !CcView() ) {
-    if( !depressed ) {
-      select_held = 1;
-      select_used = 0;
-      return 1;
-    }
-    if( !select_held )
-      return 1;
+#endif
+  // 2. the release always ends the hold, also when the visible track has
+  // become a CC track meanwhile (CC view: no next view then)
+  if( button == SEQ_UI_BUTTON_Select && depressed && select_held ) {
     select_held = 0;
-    if( !select_used ) {
+    if( !select_used && !CcView() ) {
       view = (view + 1) % NUM_VIEWS;
       if( ui_selected_item >= NumItems() )
 	ui_selected_item = 0;
       harmony_moves = 0;
+    }
+    return 1;
+  }
+  if( button == SEQ_UI_BUTTON_Select && !CcView() ) {
+    if( !depressed ) {
+      select_held = 1;
+      select_used = 0;
     }
     return 1;
   }
@@ -2044,8 +2056,12 @@ s32 SEQ_UI_GEN_TempActive(void)
   return temp_held;
 }
 
+// returns -1 if Temp is not available (LIVE keeps its normal function)
 s32 SEQ_UI_GEN_TempButton(s32 depressed)
 {
+#if !GEN_TEMP
+  return -1;
+#else
   u8 track;
 
   if( !depressed ) {
@@ -2089,6 +2105,7 @@ s32 SEQ_UI_GEN_TempButton(s32 depressed)
   temp_tracks = 0;
   SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Temp:", "changes undone");
   return 1;
+#endif
 }
 
 
