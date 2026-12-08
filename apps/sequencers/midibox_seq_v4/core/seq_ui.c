@@ -930,6 +930,10 @@ static s32 SEQ_UI_Button_JamStep(s32 depressed)
 
 static s32 SEQ_UI_Button_Live(s32 depressed)
 {
+  // Gen page: LIVE = Temp (also the release after leaving the page)
+  if( ui_page == SEQ_UI_PAGE_GEN || SEQ_UI_GEN_TempActive() )
+    return SEQ_UI_GEN_TempButton(depressed);
+
   if( depressed ) return -1; // ignore when button depressed
 
   // switch live mode

@@ -25,6 +25,7 @@
 #include "seq_par.h"
 #include "seq_trg.h"
 #include "seq_cc.h"
+#include "seq_gen.h"
 #include "seq_live.h"
 
 
@@ -708,6 +709,15 @@ static s32 PASTE_Track(u8 track, paste_clear_mode_t paste_clear_mode)
 	  }
 	}
       }
+    }
+
+    // Gen track: its data is one block in the parameter layer memory, not
+    // steps; paste all of it (the steps above only cover the track length)
+    if( SEQ_CC_Get(track, SEQ_CC_MODE) == SEQ_CORE_TRKMODE_Gen &&
+	copypaste_par_layer[0] == SEQ_GEN_STORAGE_MAGIC0 && copypaste_par_layer[1] == SEQ_GEN_STORAGE_MAGIC1 ) {
+      MIOS32_IRQ_Disable();
+      memcpy((u8 *)&seq_par_layer_value[track][0], (u8 *)copypaste_par_layer, SEQ_GEN_STORAGE_SIZE);
+      MIOS32_IRQ_Enable();
     }
 
     // copy track name

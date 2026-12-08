@@ -470,6 +470,9 @@ static int selftest_gen(void)
   u8 prev_port = SEQ_CC_Get(track, SEQ_CC_MIDI_PORT);
   u8 prev_chn = SEQ_CC_Get(track, SEQ_CC_MIDI_CHANNEL);
   u16 prev_muted = seq_core_trk_muted;
+  u8 prev_metronome = seq_core_state.METRONOME;
+  u8 prev_step_view = ui_selected_step_view;
+  u8 prev_step = ui_selected_step;
   u8 prev_group = ui_selected_group;
   u16 prev_tracks = ui_selected_tracks;
   u8 prev_gen_mem[SEQ_GEN_STORAGE_SIZE];
@@ -480,6 +483,11 @@ static int selftest_gen(void)
   SEQ_CC_Set(track, SEQ_CC_MIDI_PORT, USB0);
   SEQ_CC_Set(track, SEQ_CC_MIDI_CHANNEL, 15);
   seq_core_trk_muted = 0xffff & ~(1 << track);
+  seq_core_state.METRONOME = 0; // its clicks go to USB1 as well
+  // steps 1-16: other tests may leave another step selected, the step view
+  // follows it
+  ui_selected_step_view = 0;
+  ui_selected_step = 0;
 
   // Track Mode page: GP6 selects Gen
   SEQ_UI_PageSet(SEQ_UI_PAGE_TRKMODE);
@@ -536,7 +544,12 @@ static int selftest_gen(void)
   int ons = 0, timing_bad = 0, len_bad = 0, other = 0;
   u32 t0 = 0;
   for(int i=0; i<n; ++i) {
-    if( notes[i].chn != 15 || notes[i].note != 60 ) { ++other; continue; }
+    if( notes[i].chn != 15 || notes[i].note != 60 ) {
+      if( other++ < 4 ) // diagnosis: whose notes are these?
+        printf("      other note: chn %d note %d vel %d tick %u\n", notes[i].chn + 1, notes[i].note,
+               notes[i].velocity, (unsigned)notes[i].tick);
+      continue;
+    }
     if( !notes[i].velocity )
       continue;
     if( ons == 0 )
@@ -1039,6 +1052,92 @@ static int selftest_gen(void)
   }
   click_button(seq_hwcfg_button.select); // back to the rhythm view
 
+  // hold SELECT + GP3: voice view (no next view on release), hold SELECT +
+  // GP1: rhythm view again
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[0]) ) {
+    char held[41], voice[41], back[41];
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 1);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 0, held);
+    click_button(seq_hwcfg_button.gp[2]);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 0);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 0, voice);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 1);
+    run_ms(50);
+    click_button(seq_hwcfg_button.gp[0]);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 0);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 0, back);
+    int ok = strncmp(held, "Rhy. PitchVoicePhr. ", 20) == 0 && strncmp(voice, "Trk. Style", 10) == 0 &&
+      strncmp(back, "Trk. Stps", 9) == 0;
+    printf("%s: hold SELECT + GP3 -> voice view, + GP1 -> rhythm view, LCD \"%s\" \"%s\"\n",
+           ok ? "ok  " : "FAIL", held, voice);
+    failed |= !ok;
+  }
+
+  // hold ALL + GP2: edit cycle slot 2 from the rhythm view, GP2 again: off
+  // (ALL may be a toggle button: then it stays on until pressed again)
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.all) && EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[0]) ) {
+    char on[41], off[41];
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.all, 1);
+    run_ms(50);
+    click_button(seq_hwcfg_button.gp[1]);
+    run_ms(1100); // message gone
+    EMU_LCD_LineGet(0, 0, on);
+    click_button(seq_hwcfg_button.gp[1]);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.all, 0);
+    run_ms(50);
+    if( seq_ui_button_state.CHANGE_ALL_STEPS ) // toggle mode: off again
+      click_button(seq_hwcfg_button.all);
+    run_ms(1100);
+    EMU_LCD_LineGet(0, 0, off);
+    int ok = strncmp(on, "Cy2  ", 5) == 0 && strncmp(off, "Trk. ", 5) == 0 && !seq_ui_button_state.CHANGE_ALL_STEPS;
+    printf("%s: hold ALL + GP2 -> cycle slot 2 edit, again -> off (ALL %s), LCD \"%s\" \"%s\"\n", ok ? "ok  " : "FAIL",
+           seq_hwcfg_button_beh.all ? "toggles" : "held", on, off);
+    failed |= !ok;
+  }
+
+  // Temp: LIVE held (or the function if the panel has no LIVE button),
+  // pulses +2, release: undone; again with SELECT while held: kept
+  {
+    u8 has_live = EMU_INPUT_ButtonAvailable(seq_hwcfg_button.live);
+    gen_track_t before, during, after, kept;
+    SEQ_GEN_TrackGet(track, &before);
+    if( has_live ) EMU_INPUT_ButtonSet(seq_hwcfg_button.live, 1); else SEQ_UI_GEN_TempButton(0);
+    run_ms(100);
+    run_ms(1500); // message gone
+    char tmp[41];
+    EMU_LCD_LineGet(0, 0, tmp);
+    EMU_INPUT_EncoderAdd(3, 2);
+    run_ms(100);
+    SEQ_GEN_TrackGet(track, &during);
+    if( has_live ) EMU_INPUT_ButtonSet(seq_hwcfg_button.live, 0); else SEQ_UI_GEN_TempButton(1);
+    run_ms(100);
+    SEQ_GEN_TrackGet(track, &after);
+
+    if( has_live ) EMU_INPUT_ButtonSet(seq_hwcfg_button.live, 1); else SEQ_UI_GEN_TempButton(0);
+    run_ms(100);
+    EMU_INPUT_EncoderAdd(3, 2);
+    run_ms(100);
+    click_button(seq_hwcfg_button.select); // keep
+    if( has_live ) EMU_INPUT_ButtonSet(seq_hwcfg_button.live, 0); else SEQ_UI_GEN_TempButton(1);
+    run_ms(100);
+    SEQ_GEN_TrackGet(track, &kept);
+    SEQ_GEN_TrackSet(track, &before);
+
+    run_ms(1100); // message gone
+    char tmp_view[41];
+    EMU_LCD_LineGet(0, 0, tmp_view);
+    int ok = strncmp(tmp, "Tmp. ", 5) == 0 && during.pulses == before.pulses + 2 &&
+      gen_track_equal(&after, &before) && kept.pulses == before.pulses + 2 &&
+      strncmp(tmp_view, "Trk. Stps", 9) == 0;
+    printf("%s: Temp (%s): pulses %d -> %d, released -> %d; SELECT kept %d, LCD \"%s\"\n",
+           ok ? "ok  " : "FAIL", has_live ? "LIVE button" : "function", before.pulses, during.pulses,
+           after.pulses, kept.pulses, tmp);
+    failed |= !ok;
+  }
+
   // step locks (rhythm view): retrigger on step 9 (GP9 mode +2, GP9), then
   // one loop without and one with a lock on step 5 (GP9 mode -1, GP5, pitch
   // view transpose +2): only the note of step 5 changes
@@ -1170,6 +1269,62 @@ static int selftest_gen(void)
              (unsigned long long)after.add_mask, (unsigned long long)after.del_mask);
     }
     failed |= !ok;
+  }
+
+  // COPY on the Gen page, PASTE on track 2: a Gen track with the same Gen
+  // data (not only the steps within the track length); CLEAR on track 2:
+  // no Gen data left. Both settings of "Paste and Clear button will modify":
+  // with Only Steps the mode is not pasted, so track 2 is a Gen track before
+  {
+    static u8 save_par[SEQ_PAR_MAX_BYTES], save_trg[SEQ_TRG_MAX_BYTES];
+    u8 save_cc[128];
+    const u8 dst = 1;
+    memcpy(save_par, seq_par_layer_value[dst], sizeof(save_par));
+    memcpy(save_trg, seq_trg_layer_value[dst], sizeof(save_trg));
+    for(int i=0; i<128; ++i) save_cc[i] = SEQ_CC_Get(dst, i);
+    u16 sel = ui_selected_tracks;
+    u8 prev_clr_all = seq_core_options.PASTE_CLR_ALL;
+
+    for(int clr_all=1; clr_all>=0; --clr_all) {
+      seq_core_options.PASTE_CLR_ALL = clr_all;
+      if( !clr_all )
+        SEQ_CC_Set(dst, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Gen);
+      SEQ_CC_Set(track, SEQ_CC_MODE, SEQ_CORE_TRKMODE_Gen);
+      gen_track_t src;
+      gen_track_init(&src);
+      src.pulses = 7 - clr_all;
+      SEQ_GEN_TrackSet(track, &src);
+      SEQ_UI_PageSet(SEQ_UI_PAGE_GEN);
+      ui_selected_tracks = 1 << track;
+      SEQ_UI_UTIL_CopyButton(0);
+      SEQ_UI_UTIL_CopyButton(1);
+      ui_selected_tracks = 1 << dst;
+      SEQ_UI_UTIL_PasteButton(0);
+      SEQ_UI_UTIL_PasteButton(1);
+      run_ms(100);
+      int same_mem = memcmp(seq_par_layer_value[dst], seq_par_layer_value[track], SEQ_GEN_STORAGE_SIZE) == 0;
+      gen_track_t a, b;
+      int st_a = SEQ_GEN_TrackGet(track, &a), st_b = SEQ_GEN_TrackGet(dst, &b);
+      int mode_b = SEQ_CC_Get(dst, SEQ_CC_MODE);
+      SEQ_UI_UTIL_ClearButton(0);
+      SEQ_UI_UTIL_ClearButton(1);
+      run_ms(100);
+      gen_track_t c;
+      int st_c = SEQ_GEN_TrackGet(dst, &c);
+      int mode_c = SEQ_CC_Get(dst, SEQ_CC_MODE);
+      int ok = mode_b == SEQ_CORE_TRKMODE_Gen && same_mem && st_a == 1 && st_b == 1 && gen_track_equal(&a, &b) &&
+        b.pulses == src.pulses && st_c == 0;
+      printf("%s: COPY/PASTE Gen track 1 -> 2 (%s): mode %d, Gen memory same %d, pulses %d; CLEAR: mode %d, Gen data %s\n",
+             ok ? "ok  " : "FAIL", clr_all ? "Complete Track" : "Only Steps", mode_b, same_mem, b.pulses, mode_c,
+             st_c ? "LEFT" : "gone");
+      failed |= !ok;
+    }
+
+    seq_core_options.PASTE_CLR_ALL = prev_clr_all;
+    memcpy(seq_par_layer_value[dst], save_par, sizeof(save_par));
+    memcpy(seq_trg_layer_value[dst], save_trg, sizeof(save_trg));
+    for(int i=0; i<128; ++i) SEQ_CC_Set(dst, i, save_cc[i]);
+    ui_selected_tracks = sel;
   }
 
   // CC and FX tracks: a fresh Gen track, GP6 in the Track Mode page again
@@ -1310,6 +1465,9 @@ static int selftest_gen(void)
   SEQ_CC_Set(track, SEQ_CC_MIDI_PORT, prev_port);
   SEQ_CC_Set(track, SEQ_CC_MIDI_CHANNEL, prev_chn);
   seq_core_trk_muted = prev_muted;
+  seq_core_state.METRONOME = prev_metronome;
+  ui_selected_step_view = prev_step_view;
+  ui_selected_step = prev_step;
   ui_selected_group = prev_group;
   ui_selected_tracks = prev_tracks;
   click_button(seq_hwcfg_button.edit);

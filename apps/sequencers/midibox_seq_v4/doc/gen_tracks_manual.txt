@@ -38,13 +38,44 @@ with the track in the pattern bank.
 
     Rhythm -> Pitch -> Voice -> Phrase -> Repeat -> Groove -> Cycle -> Random
 
+  Hold SELECT to jump to a view: the LCD lists the views over GP1-GP8, the
+  GP LEDs 1-8 light up (the current view flashes), and GP buttons 1-8
+  select the view. Releasing SELECT without pressing a GP button goes to
+  the next view as before.
+
   GP encoder 1 always shows the track ("G1T1"). The other encoders edit the
   parameters of the view; the right LCD shows a preview of what will play
   (notes, repeats, velocities, lanes) or the step view.
 
   The left LCD shows "Trk." when the edits go to the whole track, "CyN" when
-  cycle slot N is edited (Cycle view) and "StN" when the locks of step N are
-  edited (Rhythm view, step mode Lock).
+  cycle slot N is edited (Cycle view, or ALL + GP button) and "StN" when
+  the locks of step N are edited (Rhythm view, step mode Lock). "Tmp."
+  means a Temp edit is running.
+
+
++ Buttons on the Gen page
+
+  SELECT          next view; held: GP1-8 select a view (see above)
+  ALL + GP N      edit cycle slot N from any view, without going to the
+                  Cycle view. Press the same GP button again (with ALL) to
+                  go back to the track's own values. While ALL is active
+                  the GP LEDs show the slots (the edited one flashes) and
+                  the GP buttons do nothing else. With ALL in toggle mode
+                  (BUTTON_BEH_ALL 1) press ALL again to leave it.
+  LIVE (held)     Temp: hold LIVE, change anything on the Gen page, release
+                  LIVE: the Gen data of all Gen tracks goes back to how it
+                  was when LIVE was pressed. Press SELECT while LIVE is
+                  still held to keep the changes instead. Tracks whose
+                  pattern was changed meanwhile are not restored. On other
+                  pages LIVE switches live forwarding as usual.
+  COPY/PASTE/CLEAR  as on other pages: the whole track. PASTE takes all
+                  Gen data along when the destination is a Gen track. With
+                  the Options page item "Paste and Clear button will
+                  modify" on "Complete Track" the destination becomes a
+                  Gen track; with "Only Steps" the track mode is not
+                  pasted, so paste onto a Gen track. CLEAR removes the Gen
+                  data (the track plays the defaults); with "Complete
+                  Track" it also becomes a normal track again.
 
 
 + Rhythm view
@@ -235,7 +266,5 @@ with the track in the pattern bank.
 + Not yet / open
 
   - Not tested on hardware yet (only in the Linux emulator).
-  - Buttons for Clear, Copy and Temp (temporary edits) of the Gen page are
-    not assigned yet.
   - No BLM view.
   - Per-step locks of CC values; FX pass-through without pulses.

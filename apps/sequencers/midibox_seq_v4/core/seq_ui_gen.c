@@ -2,7 +2,15 @@
 /*
  * Gen track page
  *
- * Eight views, SELECT switches to the next one:
+ * Eight views, SELECT switches to the next one. Hold SELECT: the GP LEDs
+ * and the LCD show the views, GP buttons 1-8 jump to one.
+ *
+ * Hold ALL (or ALL toggled on) + GP button N: edit cycle slot N from any
+ * view (again: back to the track's own values).
+ *
+ * Temp: hold LIVE on this page, edit, release LIVE: the Gen data of all Gen
+ * tracks is restored ("Tmp." instead of "Trk."). SELECT while LIVE is held
+ * keeps the changes. Not restored on tracks whose pattern changed.
  *
  * Rhythm: GP encoders 1-8 edit the rhythm parameters of all selected Gen
  *   tracks, GP encoder 9 selects what the GP buttons do with the 16 steps
@@ -82,6 +90,8 @@
 #include "seq_core.h"
 #include "seq_cc.h"
 #include "seq_gen.h"
+#include "seq_par.h"
+#include "seq_pattern.h"
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -221,6 +231,24 @@ static u8 random_target = GEN_R_PITCH; // lane shown in the random view
 static u8 step_mode = STEP_PULSE; // what the GP buttons do in the rhythm view
 static s8 edit_step = -1;        // step edited (locks), -1: none
 static u8 cc_mode = CC_VALUE;    // what the knobs edit in the CC view
+static u8 select_held;           // SELECT held: GP1-8 select the view
+static u8 select_used;           // a view was selected while SELECT was held
+
+// Temp (LIVE held): copy of the Gen data of all tracks. 14.5 KB: in the
+// otherwise unused CCM on the STM32F4 (no DMA access needed).
+#if defined(MIOS32_FAMILY_STM32F4xx)
+# define TEMP_SECTION __attribute__ ((section (".bss_ccm")))
+#else
+# define TEMP_SECTION
+#endif
+static u8 TEMP_SECTION temp_buf[SEQ_CORE_NUM_TRACKS][SEQ_GEN_STORAGE_SIZE];
+static u16 temp_tracks;          // tracks to restore on release
+static seq_pattern_t temp_pattern[SEQ_CORE_NUM_GROUPS];
+static u8 temp_held;
+
+static const char view_names[NUM_VIEWS][6] = {
+  "Rhy. ", "Pitch", "Voice", "Phr. ", "Rep. ", "Grv. ", "Cyc. ", "Rnd. "
+};
 
 static const char cc_mode_names[NUM_CC_MODES][6] = { "Value", " CC# ", "Rand.", "Phase", "Slew ", "Rate " };
 
@@ -548,6 +576,25 @@ static s32 LED_Handler(u16 *gp_leds)
     for(k=0; k<GEN_CC_KNOBS; ++k)
       if( c.knob[k].flags & GEN_CC_PRESET )
 	leds |= 1 << (k + 1);
+    *gp_leds = leds;
+    return 0;
+  }
+
+  if( select_held ) {
+    // the views, the current one flashes
+    *gp_leds = (1 << NUM_VIEWS) - 1;
+    if( ui_cursor_flash )
+      *gp_leds &= ~(1 << view);
+    return 0;
+  }
+
+  if( seq_ui_button_state.CHANGE_ALL_STEPS ) {
+    // ALL: the cycle slots, the edited one flashes
+    gen_cycles_t c;
+    SEQ_GEN_CyclesGet(visible_track, &c);
+    u16 leds = (c.num_cycles >= 16) ? 0xffff : ((1 << c.num_cycles) - 1);
+    if( edit_cycle >= 0 && ui_cursor_flash )
+      leds &= ~(1 << edit_cycle);
     *gp_leds = leds;
     return 0;
   }
@@ -964,6 +1011,34 @@ static s32 CycleButton(u8 slot)
 
 static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 {
+  // SELECT: next view when released without a GP button; held: GP1-8
+  // select the view. While LIVE is held (Temp): keep the changes.
+  if( button == SEQ_UI_BUTTON_Select && temp_held ) {
+    // also in the CC view
+    if( !depressed ) {
+      temp_tracks = 0;
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Temp:", "changes kept");
+    }
+    return 1;
+  }
+  if( button == SEQ_UI_BUTTON_Select && !CcView() ) {
+    if( !depressed ) {
+      select_held = 1;
+      select_used = 0;
+      return 1;
+    }
+    if( !select_held )
+      return 1;
+    select_held = 0;
+    if( !select_used ) {
+      view = (view + 1) % NUM_VIEWS;
+      if( ui_selected_item >= NumItems() )
+	ui_selected_item = 0;
+      harmony_moves = 0;
+    }
+    return 1;
+  }
+
   if( depressed ) return 0; // ignore when button depressed
 
   if( button <= SEQ_UI_BUTTON_GP16 ) {
@@ -973,6 +1048,35 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
     if( CcView() )
       return CcButton((u8)button);
+
+    if( select_held ) {
+      // jump to a view
+      if( (int)button < NUM_VIEWS ) {
+	view = (u8)button;
+	if( ui_selected_item >= NumItems() )
+	  ui_selected_item = 0;
+	harmony_moves = 0;
+	select_used = 1;
+      }
+      return 1;
+    }
+
+    if( seq_ui_button_state.CHANGE_ALL_STEPS ) {
+      // ALL + GP button: edit a cycle slot from any view
+      gen_cycles_t c;
+      SEQ_GEN_CyclesGet(visible_track, &c);
+      if( (int)button >= c.num_cycles )
+	return 0;
+      edit_cycle = (edit_cycle == (s8)button) ? -1 : (s8)button;
+      edit_step = -1; // one edit mode at a time
+      char buffer[20];
+      if( edit_cycle >= 0 )
+	sprintf(buffer, "Cycle %d: edit", edit_cycle + 1);
+      else
+	sprintf(buffer, "Cycle edit off");
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "", buffer);
+      return 1;
+    }
     if( view == VIEW_PITCH )
       return KeyboardButton(visible_track, (u8)button);
     if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE )
@@ -1050,14 +1154,8 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 
   switch( button ) {
     case SEQ_UI_BUTTON_Select:
-      if( CcView() ) { // CC view: SELECT switches the knob mode
-	cc_mode = (cc_mode + 1) % NUM_CC_MODES;
-	return 1;
-      }
-      view = (view + 1) % NUM_VIEWS;
-      if( ui_selected_item >= NumItems() )
-	ui_selected_item = 0;
-      harmony_moves = 0;
+      // CC view: SELECT switches the knob mode (other views: above)
+      cc_mode = (cc_mode + 1) % NUM_CC_MODES;
       return 1;
 
     case SEQ_UI_BUTTON_Right:
@@ -1711,8 +1809,22 @@ static s32 LCD_Handler(u8 high_prio)
   ShownTrackGet(visible_track, &gt);
 
   if( high_prio ) {
-    if( is_gen && view == VIEW_RHYTHM )
+    if( is_gen && view == VIEW_RHYTHM && !select_held )
       PrintPlayhead(visible_track, &gt);
+    return 0;
+  }
+
+  if( is_gen && select_held && !CcView() ) {
+    // the views over GP1-8
+    int i;
+    SEQ_LCD_CursorSet(0, 0);
+    for(i=0; i<NUM_VIEWS; ++i)
+      SEQ_LCD_PrintString(view_names[i]);
+    SEQ_LCD_PrintString("Hold SELECT, press GP1-8 for a view.    ");
+    SEQ_LCD_CursorSet(0, 1);
+    for(i=0; i<NUM_VIEWS; ++i)
+      SEQ_LCD_PrintString(i == view ? "  *  " : "     ");
+    SEQ_LCD_PrintString("Release SELECT alone: next view.        ");
     return 0;
   }
 
@@ -1770,8 +1882,12 @@ static s32 LCD_Handler(u8 high_prio)
     }
   }
 
-  // cycle or step edit: the edited slot or step instead of "Trk."
-  if( edit_step >= 0 ) {
+  // cycle or step edit: the edited slot or step instead of "Trk."; Temp:
+  // "Tmp."
+  if( temp_held && edit_step < 0 && edit_cycle < 0 ) {
+    SEQ_LCD_CursorSet(0, 0);
+    SEQ_LCD_PrintString("Tmp. ");
+  } else if( edit_step >= 0 ) {
     SEQ_LCD_CursorSet(0, 0);
     SEQ_LCD_PrintFormattedString("St%-2d ", edit_step + 1);
   } else if( edit_cycle >= 0 ) {
@@ -1784,10 +1900,68 @@ static s32 LCD_Handler(u8 high_prio)
 
 
 /////////////////////////////////////////////////////////////////////////////
+// Temp: LIVE held on the Gen page (called from seq_ui.c)
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_UI_GEN_TempActive(void)
+{
+  return temp_held;
+}
+
+s32 SEQ_UI_GEN_TempButton(s32 depressed)
+{
+  u8 track;
+
+  if( !depressed ) {
+    if( temp_held )
+      return 1;
+    // save the Gen data of all Gen tracks and the patterns they belong to
+    temp_tracks = 0;
+    for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+      if( !IsGenTrack(track) )
+	continue;
+      MIOS32_IRQ_Disable();
+      memcpy(temp_buf[track], (u8 *)&seq_par_layer_value[track][0], SEQ_GEN_STORAGE_SIZE);
+      MIOS32_IRQ_Enable();
+      temp_tracks |= 1 << track;
+    }
+    memcpy(temp_pattern, seq_pattern, sizeof(temp_pattern));
+    temp_held = 1;
+    SEQ_UI_Msg(SEQ_UI_MSG_USER, 1500, "Temp: undone on release", "SELECT: keep");
+    return 1;
+  }
+
+  if( !temp_held )
+    return 1;
+  temp_held = 0;
+  if( !temp_tracks )
+    return 1; // kept
+
+  // restore, except on tracks that are no Gen tracks anymore or whose
+  // pattern changed meanwhile
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    if( !(temp_tracks & (1 << track)) || !IsGenTrack(track) )
+      continue;
+    u8 group = track / SEQ_CORE_NUM_TRACKS_PER_GROUP;
+    if( seq_pattern[group].pattern != temp_pattern[group].pattern ||
+	seq_pattern[group].bank != temp_pattern[group].bank )
+      continue;
+    MIOS32_IRQ_Disable();
+    memcpy((u8 *)&seq_par_layer_value[track][0], temp_buf[track], SEQ_GEN_STORAGE_SIZE);
+    MIOS32_IRQ_Enable();
+  }
+  temp_tracks = 0;
+  SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Temp:", "changes undone");
+  return 1;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
 // Initialisation
 /////////////////////////////////////////////////////////////////////////////
 s32 SEQ_UI_GEN_Init(u32 mode)
 {
+  select_held = 0; // SELECT may have been released on another page
+
   // install callback routines
   SEQ_UI_InstallButtonCallback(Button_Handler);
   SEQ_UI_InstallEncoderCallback(Encoder_Handler);
