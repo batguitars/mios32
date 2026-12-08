@@ -586,7 +586,8 @@ static int selftest_gen(void)
     failed |= !ok;
   }
 
-  // play: notes on the expected steps (96 ticks per 16th), length 96 ticks
+  // play: notes on the expected steps (96 ticks per 16th), length 48 ticks
+  // (default sustain 25: half a step)
   static const int pulse_steps[] = { 0, 2, 4, 7, 10, 13 };
   emu_midi_note_t notes[256];
   EMU_MIDI_TxCaptureStart(USB0);
@@ -619,7 +620,7 @@ static int selftest_gen(void)
     for(int j=i+1; j<n; ++j)
       if( notes[j].chn == 15 && notes[j].note == 60 && !notes[j].velocity ) {
         long len = (long)(notes[j].tick - notes[i].tick);
-        if( (len < 96 - 3 || len > 96 + 3) && notes[i].tick + 96 < stop_tick ) {
+        if( (len < 48 - 3 || len > 48 + 3) && notes[i].tick + 48 < stop_tick ) {
           ++len_bad;
           printf("      note at tick %u: length %ld (stop at %u)\n", (unsigned)notes[i].tick, len, (unsigned)stop_tick);
         }

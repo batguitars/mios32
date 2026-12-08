@@ -157,7 +157,7 @@ void gen_track_init(gen_track_t *t)
   t->division = GEN_DIV_1_16;
   t->free_div = GEN_PPQN / 4;
   t->velocity = 100;
-  t->sustain = GEN_SUSTAIN_MAX / 2;
+  t->sustain = GEN_SUSTAIN_MAX / 4;  /* half a division */
   t->add_mask = 0;
   t->del_mask = 0;
   t->num_pitches = 1;
