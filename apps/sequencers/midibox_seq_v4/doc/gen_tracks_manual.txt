@@ -104,6 +104,11 @@ from a V4+ pattern stays silent there.
                  random rate lanes start again on that step.
          Clear   remove all locks of the step.
 
+  The step (and the cycle slot, see below) stays selected when you change
+  the track: the same step of each selected track is edited. The left LCD
+  shows "StN" / "CyN" as a reminder; press the step again, or set Edit to
+  Off, to leave.
+
   The step view shows 'L' on steps with locks and 'R' on retrigger steps.
   A step's locks apply until the next step; the repeats of a pulse keep
   the locks of the step they started on.
@@ -205,12 +210,14 @@ from a V4+ pattern stays silent there.
   track: cycle 1 on the first loop, cycle 2 on the second, and so on.
 
   GP2  Cycles     number of cycles, 1-16
-  GP3  Edit       Off, or the slot 1-16 that is edited
+  GP3  Edit       Off, or the slot that is edited (1 up to Cycles)
   GP4  Action     what GP buttons 1-16 do with the slots:
                     Edit   select the slot to edit
                     Mute   the slot plays nothing
                     Clear  the slot plays the track's values again
                     Copy   press the source, then the destination
+                  Only the slots up to Cycles respond. Lowering Cycles
+                  below the edited slot ends the edit.
 
   While a slot is edited, all views show and change that slot's values
   ("CyN"). With Edit = Off, changes apply to all cycles relatively (a cycle

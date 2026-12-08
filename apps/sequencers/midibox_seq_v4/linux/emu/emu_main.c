@@ -1035,6 +1035,30 @@ static int selftest_gen(void)
   EMU_INPUT_EncoderAdd(4, -2); // action Edit again
   run_ms(50);
 
+  // cycle edit only on the slots that play (2 cycles): GP3 +10 stops at
+  // slot 2, GP5 (slot 5) is ignored, Cycles -1 (GP2) ends the edit of slot 2
+  {
+    char e2[41], e5[41], e_off[41];
+    EMU_INPUT_EncoderAdd(3, 10);
+    run_ms(50);
+    EMU_LCD_LineGet(0, 0, e2);
+    if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[4]) )
+      click_button(seq_hwcfg_button.gp[4]);
+    run_ms(50);
+    EMU_LCD_LineGet(0, 0, e5);
+    EMU_INPUT_EncoderAdd(2, -1);
+    run_ms(50);
+    EMU_LCD_LineGet(0, 0, e_off);
+    EMU_INPUT_EncoderAdd(2, 1); // 2 cycles again
+    run_ms(50);
+    SEQ_GEN_CyclesGet(track, &cy);
+    int lim_ok = strncmp(e2, "Cy2  ", 5) == 0 && strncmp(e5, "Cy2  ", 5) == 0 &&
+      strncmp(e_off, "Trk. ", 5) == 0 && cy.num_cycles == 2;
+    printf("%s: cycle edit limited to the cycles: \"%.5s\" GP5 \"%.5s\" Cycles 1 \"%.5s\"\n",
+           lim_ok ? "ok  " : "FAIL", e2, e5, e_off);
+    failed |= !lim_ok;
+  }
+
   // random view (SELECT): pitch lane (default) amount -100 (GP3): every
   // loop moves the notes, the timing stays. Cycles off meanwhile.
   {
@@ -1243,6 +1267,25 @@ static int selftest_gen(void)
            ok ? "ok  " : "FAIL", has_live ? "LIVE button" : "function", before.pulses, during.pulses,
            after.pulses, kept.pulses, tmp);
     failed |= !ok;
+  }
+
+  // SELECT held, then LIVE, SELECT released, LIVE released: the SELECT
+  // hold has ended (no view menu on the LCD)
+  {
+    u8 has_live = EMU_INPUT_ButtonAvailable(seq_hwcfg_button.live);
+    char sel[41];
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 1);
+    run_ms(50);
+    if( has_live ) EMU_INPUT_ButtonSet(seq_hwcfg_button.live, 1); else SEQ_UI_GEN_TempButton(0);
+    run_ms(50);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 0);
+    run_ms(50);
+    if( has_live ) EMU_INPUT_ButtonSet(seq_hwcfg_button.live, 0); else SEQ_UI_GEN_TempButton(1);
+    run_ms(1100); // message gone
+    EMU_LCD_LineGet(0, 0, sel);
+    int sel_ok = strncmp(sel, "Trk. Stps", 9) == 0;
+    printf("%s: SELECT released while LIVE held: hold ended, LCD \"%s\"\n", sel_ok ? "ok  " : "FAIL", sel);
+    failed |= !sel_ok;
   }
 
   // step locks (rhythm view): retrigger on step 9 (GP9 mode +2, GP9), then

@@ -318,6 +318,14 @@ static u8 CcView(void)
   return IsGenTrack(visible_track) && GenKind(visible_track) == GEN_KIND_CC;
 }
 
+// number of cycles of the visible track
+static u8 VisibleCycles(void)
+{
+  gen_cycles_t c;
+  SEQ_GEN_CyclesGet(SEQ_UI_VisibleTrackGet(), &c);
+  return c.num_cycles;
+}
+
 static u8 NumItems(void)
 {
   if( CcView() ) return NUM_CC_ITEMS;
@@ -926,9 +934,15 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
 	  changed = 1;
 	}
       }
+      // the edited slot or copy source doesn't play anymore: edit off
+      if( edit_cycle >= VisibleCycles() )
+	edit_cycle = -1;
+      if( copy_source >= VisibleCycles() )
+	copy_source = -1;
       return changed;
     case ITEM_C_EDIT:
-      edit_cycle = IncValue(edit_cycle, -1, GEN_MAX_CYCLES - 1, incrementer, 0);
+      // the slots that play on the visible track
+      edit_cycle = IncValue(edit_cycle, -1, VisibleCycles() - 1, incrementer, 0);
       edit_step = -1; // one edit mode at a time
       return 1;
     case ITEM_C_ACTION:
@@ -1042,6 +1056,10 @@ static s32 CycleButton(u8 slot)
   u8 track;
   char buffer[21];
 
+  // only the slots that play on the visible track (like ALL + GP)
+  if( slot >= VisibleCycles() )
+    return 0;
+
   switch( cycle_action ) {
   case ACTION_EDIT:
     edit_cycle = (edit_cycle == slot) ? -1 : (s8)slot;
@@ -1062,6 +1080,9 @@ static s32 CycleButton(u8 slot)
 	continue;
       gen_cycles_t c;
       SEQ_GEN_CyclesGet(track, &c);
+      if( slot >= c.num_cycles ||
+	  (cycle_action == ACTION_COPY && copy_source >= c.num_cycles) )
+	continue; // fewer cycles on this track
       if( cycle_action == ACTION_MUTE )
 	gen_cycle_mute(&c, slot, !gen_cycle_muted(&c, slot));
       else if( cycle_action == ACTION_CLEAR )
@@ -1088,6 +1109,8 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     if( !depressed ) {
       temp_tracks = 0;
       SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Temp:", "changes kept");
+    } else {
+      select_held = 0; // SELECT held before LIVE: the hold ends as well
     }
     return 1;
   }
