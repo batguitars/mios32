@@ -33,7 +33,9 @@
 #include "seq_robotize.h"
 #include "seq_morph.h"
 #include "seq_lfo.h"
-#include "seq_gen.h"
+#ifdef MBSEQV4P
+#include "seq_gen.h" // Gen tracks: V4+ only
+#endif
 #include "seq_midi_port.h"
 #include "seq_midi_in.h"
 #include "seq_midi_router.h"

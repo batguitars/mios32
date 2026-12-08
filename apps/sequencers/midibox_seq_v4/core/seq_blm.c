@@ -563,6 +563,7 @@ static s32 SEQ_BLM_LED_UpdateTrackMode(void)
   // red LEDs: display position marker
   ///////////////////////////////////////////////////////////////////////////
   for(i=0; i<BLM_SCALAR_MASTER_NUM_ROWS; ++i) {
+#ifdef MBSEQV4P
     // Gen track: pulses and Gen playhead (or cycle slots)
     u16 gen_green, gen_red;
     if( SEQ_UI_GEN_BlmLeds(i, &gen_green, &gen_red) ) {
@@ -570,6 +571,7 @@ static s32 SEQ_BLM_LED_UpdateTrackMode(void)
       blm_scalar_master_leds_red[i] = gen_red;
       continue;
     }
+#endif
 
     blm_scalar_master_leds_green[i] = SEQ_TRG_Get16(i, ui_selected_step_view, ui_selected_trg_layer, ui_selected_instrument);
     blm_scalar_master_leds_red[i] = 0x0000;
@@ -636,9 +638,11 @@ static s32 SEQ_BLM_LED_UpdateTrackMode(void)
 
 static s32 SEQ_BLM_BUTTON_GP_TrackMode(u8 button_row, u8 button_column, u8 depressed)
 {
+#ifdef MBSEQV4P
   // Gen track (selected above): the pad toggles a pulse
   if( SEQ_UI_GEN_BlmButton(SEQ_UI_VisibleTrackGet(), button_column % 16, depressed, 1) >= 0 )
     return 0;
+#endif
 
   // -> common edit handling
   return SEQ_UI_EDIT_Button_Handler(button_column % 16, depressed);
