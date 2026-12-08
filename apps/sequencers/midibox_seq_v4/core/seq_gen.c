@@ -30,6 +30,12 @@
 #include "seq_cc.h"
 #include "tasks.h"
 
+// Gen tracks are a V4+ (STM32F4) feature: their runtime state (~3.4 KB) does
+// not fit into the LPC17 RAM, and their MIDI task path needs ~1.4 KB stack
+// (LPC17: 1.4 KB in total). Without MBSEQV4P nothing of this file is built;
+// the callers are guarded.
+#ifdef MBSEQV4P
+
 
 /////////////////////////////////////////////////////////////////////////////
 // Local definitions
@@ -490,3 +496,5 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
 
   return num_events;
 }
+
+#endif /* MBSEQV4P */

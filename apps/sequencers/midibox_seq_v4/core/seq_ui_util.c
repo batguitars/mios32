@@ -711,6 +711,7 @@ static s32 PASTE_Track(u8 track, paste_clear_mode_t paste_clear_mode)
       }
     }
 
+#ifdef MBSEQV4P
     // Gen track: its data is one block in the parameter layer memory, not
     // steps; paste all of it (the steps above only cover the track length)
     // (only if the copied track was a Gen track: a normal track's notes may
@@ -722,6 +723,7 @@ static s32 PASTE_Track(u8 track, paste_clear_mode_t paste_clear_mode)
       memcpy((u8 *)&seq_par_layer_value[track][0], (u8 *)copypaste_par_layer, SEQ_GEN_STORAGE_SIZE);
       MIOS32_IRQ_Enable();
     }
+#endif
 
     // copy track name
     memcpy((u8 *)seq_core_trk[track].name, (u8 *)copypaste_trk_name, 81);

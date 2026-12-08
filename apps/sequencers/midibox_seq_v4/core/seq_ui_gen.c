@@ -99,6 +99,38 @@
 #include "seq_par.h"
 #include "seq_pattern.h"
 
+#ifndef MBSEQV4P
+/////////////////////////////////////////////////////////////////////////////
+// Gen tracks are a V4+ (STM32F4) feature (see seq_gen.c). Without it: a page
+// that says so, and hooks that do nothing.
+/////////////////////////////////////////////////////////////////////////////
+static s32 LCD_Handler(u8 high_prio)
+{
+  if( high_prio )
+    return 0;
+  SEQ_LCD_CursorSet(0, 0);
+  SEQ_LCD_PrintString("Gen tracks need a MIDIbox SEQ V4+       ");
+  SEQ_LCD_PrintSpaces(40);
+  SEQ_LCD_CursorSet(0, 1);
+  SEQ_LCD_PrintString("(STM32F4 core: RAM and stack).          ");
+  SEQ_LCD_PrintSpaces(40);
+  return 0;
+}
+
+s32 SEQ_UI_GEN_Init(u32 mode)
+{
+  SEQ_UI_InstallLCDCallback(LCD_Handler);
+  return 0;
+}
+
+s32 SEQ_UI_GEN_TempActive(void) { return 0; }
+s32 SEQ_UI_GEN_TempButton(s32 depressed) { return -1; }
+s32 SEQ_UI_GEN_BlmUpdate(void) { return 0; }
+s32 SEQ_UI_GEN_BlmLeds(u8 track, u16 *green, u16 *red) { return 0; }
+s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui) { return -1; }
+
+#else /* MBSEQV4P */
+
 
 /////////////////////////////////////////////////////////////////////////////
 // Local definitions
@@ -240,25 +272,18 @@ static u8 cc_mode = CC_VALUE;    // what the knobs edit in the CC view
 static u8 select_held;           // SELECT held: GP1-8 select the view
 static u8 select_used;           // a view was selected while SELECT was held
 
-// Temp (LIVE held): copy of the Gen data of all tracks, 14.5 KB. Only
-// where there is room: the otherwise unused CCM of the STM32F4 (no DMA
-// access needed), and the emulator. Elsewhere (LPC17: main and AHB RAM are
-// full) LIVE keeps its normal function on this page.
+// Temp (LIVE held): copy of the Gen data of all tracks, 14.5 KB: in the
+// otherwise unused CCM of the STM32F4 (no DMA access needed); the emulator
+// has plenty of RAM
 #if defined(MIOS32_FAMILY_STM32F4xx)
-# define GEN_TEMP 1
 # define TEMP_SECTION __attribute__ ((section (".bss_ccm")))
-#elif defined(MIOS32_FAMILY_EMULATION)
-# define GEN_TEMP 1
-# define TEMP_SECTION
 #else
-# define GEN_TEMP 0
+# define TEMP_SECTION
 #endif
-#if GEN_TEMP
 static u8 TEMP_SECTION temp_buf[SEQ_CORE_NUM_TRACKS][SEQ_GEN_STORAGE_SIZE];
 static u16 temp_tracks;          // tracks to restore on release
 static seq_pattern_t temp_pattern[SEQ_CORE_NUM_GROUPS];
-#endif
-static u8 temp_held;             // always 0 without GEN_TEMP
+static u8 temp_held;
 
 static const char view_names[NUM_VIEWS][6] = {
   "Rhy. ", "Pitch", "Voice", "Phr. ", "Rep. ", "Grv. ", "Cyc. ", "Rnd. "
@@ -1058,7 +1083,6 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
 {
   // SELECT: next view when released without a GP button; held: GP1-8
   // select the view. While LIVE is held (Temp): keep the changes.
-#if GEN_TEMP
   if( button == SEQ_UI_BUTTON_Select && temp_held ) {
     // also in the CC view
     if( !depressed ) {
@@ -1067,8 +1091,7 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     }
     return 1;
   }
-#endif
-  // 2. the release always ends the hold, also when the visible track has
+  // the release always ends the hold, also when the visible track has
   // become a CC track meanwhile (CC view: no next view then)
   if( button == SEQ_UI_BUTTON_Select && depressed && select_held ) {
     select_held = 0;
@@ -2056,12 +2079,10 @@ s32 SEQ_UI_GEN_TempActive(void)
   return temp_held;
 }
 
-// returns -1 if Temp is not available (LIVE keeps its normal function)
+// returns -1 if Temp is not available (stub without V4+: LIVE keeps its
+// normal function)
 s32 SEQ_UI_GEN_TempButton(s32 depressed)
 {
-#if !GEN_TEMP
-  return -1;
-#else
   u8 track;
 
   if( !depressed ) {
@@ -2105,7 +2126,6 @@ s32 SEQ_UI_GEN_TempButton(s32 depressed)
   temp_tracks = 0;
   SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Temp:", "changes undone");
   return 1;
-#endif
 }
 
 
@@ -2128,3 +2148,5 @@ s32 SEQ_UI_GEN_Init(u32 mode)
 
   return 0; // no error
 }
+
+#endif /* MBSEQV4P */
