@@ -184,7 +184,17 @@ typedef struct {
   uint8_t  prob_phase;                 /* selects which notes are silenced */
   /* version 7 */
   uint8_t  kind;                       /* gen_kind_t */
+  /* version 8 */
+  uint8_t  length;                     /* loop length, see gen_length_ticks() (0 = off) */
 } gen_track_t;
+
+/* ---- length ----
+ * Length restarts the track every N bars (or a fraction of a bar), also in
+ * the middle of its steps; each restart counts as a loop (the next cycle
+ * plays). 0 = off, 1..4 = 1/16, 1/8, 1/4, 1/2 bar, 5..68 = 1..64 bars
+ * (4/4). Not a parameter ID: the same in all cycles and steps. */
+#define GEN_LENGTH_OFF       0
+#define GEN_LENGTH_MAX       68
 
 /* ---- parameter IDs (cycles, later random and step locks) ---- */
 typedef enum {
@@ -219,16 +229,24 @@ typedef struct {
 /* ---- per-step locks and retrigger ----
  * Parameter values locked to a step (see gen_lockable()), from a pool
  * shared by all steps, and retrigger steps: they restart the style, the
- * phrase, the groove and the rate lanes. Only bytes, no padding. */
+ * phrase, the groove and the rate lanes. Only bytes, no padding.
+ * On CC tracks the pool holds knob values instead (kind GEN_LOCKS_CC, see
+ * gen_cc_lock_set()). The functions of one kind see a pool of the other
+ * kind as empty, and take new entries only when it is empty (its kind
+ * changes then). */
 #define GEN_MAX_LOCKS        64
 #define GEN_LOCKS_VERSION    1
+
+#define GEN_LOCKS_PARAM      0    /* kind: parameter locks (Note/FX tracks) */
+#define GEN_LOCKS_CC         1    /* kind: knob values (CC tracks) */
 
 typedef struct {
   uint8_t  version;                /* GEN_LOCKS_VERSION */
   uint8_t  count;                  /* used entries */
-  uint8_t  reserved[2];
+  uint8_t  kind;                   /* GEN_LOCKS_PARAM or GEN_LOCKS_CC (was reserved: 0) */
+  uint8_t  reserved;
   uint8_t  retrig[GEN_MAX_STEPS / 8]; /* bit n = step n retriggers */
-  uint8_t  lock[GEN_MAX_LOCKS][3]; /* step, gen_param_t, value */
+  uint8_t  lock[GEN_MAX_LOCKS][3]; /* step, gen_param_t or knob, value */
 } gen_locks_t;
 
 /* ---- random lanes ----
@@ -237,8 +255,9 @@ typedef struct {
  * 'rate' division. The amount (-100..100) sets the depth; its sign selects
  * the behaviour (see gen_random_name()/README): for note targets + = each
  * note differently (poly), - = all notes equally (mono); they change the
- * repeats of a pulse as well. Only bytes, no padding: hosts may store the struct as it is. Playback changes the lane
- * values (evolution). */
+ * repeats of a pulse as well. Only bytes, no padding: hosts may store the
+ * struct as it is. Playback changes the lane values (evolution), except of
+ * locked lanes (gen_random_set_lock()). */
 typedef enum {
   /* cycle lanes */
   GEN_R_STEPS = 0,  /* - fewer, + more steps */
@@ -263,8 +282,10 @@ typedef enum {
 #define GEN_RANDOM_VERSION   1
 #define GEN_RANDOM_AMOUNT_MAX 100
 
+#define GEN_LANE_LOCK        0x80 /* in gen_lane_t.target: the values don't change */
+
 typedef struct {
-  uint8_t  target;                 /* gen_rtarget_t (= its index in gen_random_t) */
+  uint8_t  target;                 /* gen_rtarget_t (= its index), | GEN_LANE_LOCK */
   uint8_t  amount;                 /* int8 -100..100 */
   uint8_t  phase;                  /* 0..15: lane read shifted by steps */
   uint8_t  slew;                   /* 0..100 % of a lane step to glide */
@@ -303,6 +324,9 @@ typedef struct {
   uint32_t rng;         /* random evolution */
   uint8_t  lane_pos[GEN_R_COUNT]; /* lane step read last, 0xff: none yet */
   uint32_t origin;      /* grid tick of the last retrigger (0 after reset) */
+  uint32_t len_start;   /* grid tick the length counts from (restart, jump) */
+  int16_t  next_pos;    /* step played next (length restart, jump), -1: the next one */
+  uint8_t  new_loop;    /* the next step starts a loop (length restart) */
 } gen_state_t;
 
 /* One note produced by gen_tick(). */
@@ -323,6 +347,12 @@ int      gen_track_equal(const gen_track_t *a, const gen_track_t *b);
 
 uint16_t gen_division_ticks(const gen_track_t *t);
 uint16_t gen_gate_length(const gen_track_t *t);
+
+/* Length in GEN_PPQN ticks, 0 if off. */
+uint32_t gen_length_ticks(uint8_t length);
+/* Name of a length (max. 5 characters): "Off", "1/16".."1/2", "1".."64"
+ * (bars). */
+void     gen_length_name(uint8_t length, char name[6]);
 
 /* Pattern position (0..steps-1) that plays on step 'step'. */
 uint8_t  gen_step_to_pos(const gen_track_t *t, uint8_t step);
@@ -437,6 +467,10 @@ uint16_t gen_repeat_gate(const gen_track_t *t, uint32_t interval);
 /* Stops all repeats (like CLEAR on the T-1). */
 void     gen_repeats_stop(gen_state_t *s);
 
+/* Random start ("glitch"): the next step is a random one (from the seed),
+ * the length counts from there; the repeats stop. */
+void     gen_jump(const gen_track_t *t, gen_state_t *s, uint32_t seed);
+
 /* The first 'max' repeats of a pulse: offsets[i] = ticks after the pulse,
  * velocities[i] = 0 for silent repeats. Returns the number of repeats
  * (<= max; all of them for infinite repeats). */
@@ -513,7 +547,9 @@ void     gen_locks_init(gen_locks_t *l);
 void     gen_locks_sanitize(gen_locks_t *l);
 /* Like the cycle functions, with steps instead of slots.
  * gen_lock_set() returns -2 for parameters that can't be locked,
- * gen_lock_store() -2 if one of them changed (not stored). */
+ * gen_lock_store() -2 if one of them changed (not stored); both -3 if the
+ * pool holds CC locks. gen_lock_count(), gen_lock_clear() and
+ * gen_lock_copy() work on both kinds. */
 int      gen_lock_get(const gen_locks_t *l, uint8_t step, uint8_t id, int *value);
 int      gen_lock_set(gen_locks_t *l, uint8_t step, uint8_t id, int value);
 void     gen_lock_unset(gen_locks_t *l, uint8_t step, uint8_t id);
@@ -587,6 +623,28 @@ uint8_t  gen_cc_touch(const gen_cc_t *c, gen_cc_state_t *s, uint8_t knob, uint32
 int      gen_cc_tick(gen_cc_t *c, gen_cc_state_t *s, uint32_t tick,
                      gen_cc_event_t *events, int max_events);
 
+/* ---- CC step locks ----
+ * Per-step knob values in a gen_locks_t of kind GEN_LOCKS_CC. The steps and
+ * division of a gen_track_t clock the steps (gen_cc_step(); a free running
+ * clock from tick 0, no pulses). On a step with a lock the knob sends the
+ * locked value instead of its own; its random lane moves around it. Values
+ * 0..127. gen_cc_lock_set() returns -1 if the pool is full, -3 if it holds
+ * parameter locks. */
+int      gen_cc_lock_get(const gen_locks_t *l, uint8_t step, uint8_t knob, int *value);
+int      gen_cc_lock_set(gen_locks_t *l, uint8_t step, uint8_t knob, int value);
+void     gen_cc_lock_unset(gen_locks_t *l, uint8_t step, uint8_t knob);
+/* Step played at a tick. */
+uint8_t  gen_cc_step(const gen_track_t *t, uint32_t tick);
+/* gen_cc_output(), gen_cc_touch() and gen_cc_tick() with the locks of the
+ * step at the tick (t or l NULL: no locks). */
+uint8_t  gen_cc_output_at(const gen_cc_t *c, const gen_track_t *t, const gen_locks_t *l,
+                          uint8_t knob, uint32_t tick);
+uint8_t  gen_cc_touch_at(const gen_cc_t *c, gen_cc_state_t *s, const gen_track_t *t,
+                         const gen_locks_t *l, uint8_t knob, uint32_t tick);
+int      gen_cc_tick_at(gen_cc_t *c, gen_cc_state_t *s, const gen_track_t *t,
+                        const gen_locks_t *l, uint32_t tick,
+                        gen_cc_event_t *events, int max_events);
+
 /* ---- FX tracks ----
  * Held notes from MIDI in replace the pitch menu. gen_fx_t collects them
  * for hosts without a note stack. */
@@ -614,13 +672,16 @@ int      gen_random_is_cycle(uint8_t target);
 
 void     gen_random_init(gen_random_t *r);
 void     gen_random_sanitize(gen_random_t *r);
-/* New values for all lanes from a seed. */
+/* New values for all lanes from a seed (locked lanes keep theirs). */
 void     gen_random_reseed(gen_random_t *r, uint16_t seed);
 /* Amount of a target; 0 switches the lane off. */
 int      gen_random_amount(const gen_random_t *r, uint8_t target);
 void     gen_random_set_amount(gen_random_t *r, uint8_t target, int amount);
 /* Number of targets with an amount != 0. */
 int      gen_random_active(const gen_random_t *r);
+/* Locked lane: evolution and gen_random_reseed() keep its values. */
+int      gen_random_locked(const gen_random_t *r, uint8_t target);
+void     gen_random_set_lock(gen_random_t *r, uint8_t target, int lock);
 /* Lane value 0..255 at a lane step, with the phase (no slew). */
 uint8_t  gen_random_value(const gen_random_t *r, uint8_t target, uint8_t step);
 /* Lane step that plays now (0..15) for the state and tick. */
@@ -672,14 +733,15 @@ int      gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t
 uint32_t gen_rel_tick(const gen_state_t *s, uint32_t tick);
 
 /* ---- storage ---- */
-#define GEN_PACK_VERSION    7
+#define GEN_PACK_VERSION    8
 #define GEN_PACKED_SIZE_V1  27
 #define GEN_PACKED_SIZE_V2  42
 #define GEN_PACKED_SIZE_V3  45
 #define GEN_PACKED_SIZE_V4  51
 #define GEN_PACKED_SIZE_V5  54
 #define GEN_PACKED_SIZE_V6  62
-#define GEN_PACKED_SIZE     63    /* size of the current version */
+#define GEN_PACKED_SIZE_V7  63
+#define GEN_PACKED_SIZE     64    /* size of the current version */
 
 /* Writes the track as a versioned, little-endian byte block. Returns the
  * number of bytes written, or 0 if size is too small. */

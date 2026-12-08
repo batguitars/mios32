@@ -1186,6 +1186,10 @@ static s32 SEQ_UI_Button_Clear(s32 depressed)
       SEQ_UI_SONG_Clear();
       SEQ_UI_Msg_SongPos("cleared");
     }
+  } else if( ui_page == SEQ_UI_PAGE_GEN && !seq_ui_button_state.MENU_PRESSED &&
+	     SEQ_UI_GEN_ClearButton(depressed) >= 0 ) {
+    // Gen page: random start of the selected Gen tracks (-1: no Gen tracks
+    // in this firmware, V4+ only; MENU + CLEAR: patterns as on other pages)
   } else if( SEQ_UI_TRKJAM_PatternRecordSelected() ) {
     if( !depressed ) {
       SEQ_UI_UTIL_ClearLivePattern();

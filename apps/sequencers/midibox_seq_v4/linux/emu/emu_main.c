@@ -925,6 +925,21 @@ static int selftest_gen(void)
     failed |= !ok;
   }
 
+  // groove view: GP16 picks a new probability phase
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[15]) ) {
+    char hdr[41];
+    SEQ_GEN_TrackGet(track, &gt);
+    u8 phase0 = gt.prob_phase;
+    EMU_LCD_LineGet(1, 0, hdr);
+    click_button(seq_hwcfg_button.gp[15]);
+    run_ms(50);
+    SEQ_GEN_TrackGet(track, &gt);
+    int ok = gt.prob_phase != phase0 && strcmp(&hdr[33], "  New  ") == 0;
+    printf("%s: groove view GP16: probability phase %d -> %d, LCD \"%s\"\n",
+           ok ? "ok  " : "FAIL", phase0, gt.prob_phase, hdr);
+    failed |= !ok;
+  }
+
   // cycle view (SELECT): 2 cycles (GP2), edit slot 2 (GP3), back to the
   // rhythm view (SELECT) and transpose +3 (GP9) only in slot 2
   click_button(seq_hwcfg_button.select);
@@ -939,7 +954,7 @@ static int selftest_gen(void)
   SEQ_GEN_CyclesGet(track, &cy);
   char label[41];
   EMU_LCD_LineGet(0, 0, label);
-  int cyc_lcd_ok = strncmp(label, "Cy2  Cyc. Edit", 14) == 0 && strcmp(line0, "G1T1    2    2 Edit    -  0/48          ") == 0 &&
+  int cyc_lcd_ok = strncmp(label, "Cy2  Cyc. Edit", 14) == 0 && strcmp(line0, "G1T1    2    2 Edit   Off   -  0/48     ") == 0 &&
     strncmp(line, " o o . . . . . . . . . . . . . .", 32) == 0;
   printf("%s: Gen cycle view: %d cycles, LCD \"%s\" \"%s\"\n",
          (cyc_lcd_ok && cy.num_cycles == 2) ? "ok  " : "FAIL", cy.num_cycles, line0, line);
@@ -1096,7 +1111,7 @@ static int selftest_gen(void)
     SEQ_GEN_RandomGet(track, &r);
     EMU_LCD_LineGet(0, 1, line0);
     EMU_LCD_LineGet(1, 1, line);
-    int lcd_ok = strcmp(line0, "G1T1 Pitch -100   0    0%   0% 1/16     ") == 0 &&
+    int lcd_ok = strcmp(line0, "G1T1 Pitch -100   0    0%   0% 1/16  Off") == 0 &&
       strlen(line) == 40 && strcmp(&line[33], "  New  ") == 0;
     int same_time = np == nr && np > 12, moved = 0;
     for(int i=0; i<np && i<nr; ++i) {
@@ -1126,6 +1141,26 @@ static int selftest_gen(void)
              btn_ok ? "ok  " : "FAIL", line0);
       failed |= !btn_ok;
       click_button(seq_hwcfg_button.gp[5]); // pitch lane again
+
+      // GP8: lock the pitch lane; GP16 makes new values for the others
+      EMU_INPUT_EncoderAdd(8, 1);
+      run_ms(50);
+      EMU_LCD_LineGet(0, 1, line0);
+      gen_random_t locked;
+      SEQ_GEN_RandomGet(track, &locked);
+      click_button(seq_hwcfg_button.gp[15]);
+      run_ms(50);
+      SEQ_GEN_RandomGet(track, &r);
+      int lock_ok = gen_random_locked(&r, GEN_R_PITCH) && strcmp(&line0[35], "  On ") == 0 &&
+        memcmp(r.lane[GEN_R_PITCH].value, locked.lane[GEN_R_PITCH].value, GEN_LANE_STEPS) == 0 &&
+        memcmp(r.lane[GEN_R_STEPS].value, locked.lane[GEN_R_STEPS].value, GEN_LANE_STEPS) != 0;
+      EMU_INPUT_EncoderAdd(8, -1);
+      run_ms(50);
+      SEQ_GEN_RandomGet(track, &r);
+      lock_ok = lock_ok && !gen_random_locked(&r, GEN_R_PITCH);
+      printf("%s: random lane lock (GP8): pitch lane kept by GP16 new values, unlocked again, LCD \"%s\"\n",
+             lock_ok ? "ok  " : "FAIL", line0);
+      failed |= !lock_ok;
     }
 
     SEQ_GEN_CyclesSet(track, &cy_saved);
@@ -1510,6 +1545,85 @@ static int selftest_gen(void)
     ui_selected_tracks = sel;
   }
 
+  // Length (cycle view, GP5): 1/4 bar plays steps 1-4 only; CLEAR: random
+  // start (the next step is a random one)
+  if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[6]) && EMU_INPUT_ButtonAvailable(seq_hwcfg_button.clear) ) {
+    memset(&seq_par_layer_value[track][0], 0, SEQ_GEN_STORAGE_SIZE);
+    gen_track_t g;
+    gen_track_init(&g);
+    g.pulses = 16;
+    SEQ_GEN_TrackSet(track, &g);
+    SEQ_UI_PageSet(SEQ_UI_PAGE_GEN);
+    run_ms(100);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 1); // hold SELECT + GP7: cycle view
+    run_ms(50);
+    click_button(seq_hwcfg_button.gp[6]);
+    EMU_INPUT_ButtonSet(seq_hwcfg_button.select, 0);
+    run_ms(100);
+    EMU_INPUT_EncoderAdd(5, 3);
+    run_ms(100);
+    EMU_LCD_LineGet(0, 0, line0);
+    EMU_LCD_LineGet(0, 1, line);
+    SEQ_GEN_TrackGet(track, &g);
+    int max_step = -1, restarts = 0;
+    s32 prev = -1;
+    EMU_MIDI_TerminalInput("play");
+    for(int i=0; i<300; ++i) {
+      run_ms(10);
+      s32 p = SEQ_GEN_PlayedStepGet(track);
+      if( p > max_step ) max_step = p;
+      if( p == 0 && prev == 3 ) ++restarts;
+      prev = p;
+    }
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    int len_ok = g.length == 3 && max_step == 3 && restarts >= 3 &&
+      strncmp(line0, "Trk. Cyc. Edit Act. Len.", 24) == 0 && strncmp(&line[20], "  1/4", 5) == 0;
+    printf("%s: Gen length (GP5) 1/4 bar: steps up to %d, %d restarts, LCD \"%s\"\n",
+           len_ok ? "ok  " : "FAIL", max_step + 1, restarts, line);
+    failed |= !len_ok;
+
+    // length off; CLEAR while playing: the next step is a random one (3
+    // tries: a jump may land on the next step)
+    EMU_INPUT_EncoderAdd(5, -10);
+    run_ms(100);
+    int jumped = 0, tries = 0;
+    char seen[64] = "";
+    EMU_MIDI_TerminalInput("play");
+    run_ms(300);
+    for(; tries<3 && !jumped; ++tries) {
+      // pressed for 50 mS (button matrices are scanned slower); the steps
+      // played meanwhile and after it: one of them out of order
+      s32 last = SEQ_GEN_PlayedStepGet(track);
+      EMU_INPUT_ButtonSet(seq_hwcfg_button.clear, 1);
+      for(int i=0; i<80; ++i) {
+        if( i == 10 )
+          EMU_INPUT_ButtonSet(seq_hwcfg_button.clear, 0);
+        run_ms(5);
+        s32 p = SEQ_GEN_PlayedStepGet(track);
+        if( p != last ) {
+          if( p != (last + 1) % 16 ) {
+            jumped = 1;
+            if( strlen(seen) < 48 )
+              sprintf(seen + strlen(seen), " %d>%d@%d", (int)last + 1, (int)p + 1, 5 * (i + 1));
+          }
+          last = p;
+        }
+      }
+      run_ms(100);
+    }
+    EMU_MIDI_TerminalInput("stop");
+    run_ms(200);
+    SEQ_GEN_TrackGet(track, &g);
+    int clr_ok = jumped && g.length == GEN_LENGTH_OFF && SEQ_CC_Get(track, SEQ_CC_MODE) == SEQ_CORE_TRKMODE_Gen &&
+      g.pulses == 16;
+    printf("%s: CLEAR on the Gen page: random start %d (%d tries:%s), track kept %d\n",
+           clr_ok ? "ok  " : "FAIL", jumped, tries, seen, g.pulses == 16);
+    failed |= !clr_ok;
+    click_button(seq_hwcfg_button.select); // random view
+    click_button(seq_hwcfg_button.select); // rhythm view
+  }
+
   // CC and FX tracks: a fresh Gen track, GP6 in the Track Mode page again
   // switches the type
   if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.gp[5]) ) {
@@ -1582,6 +1696,65 @@ static int selftest_gen(void)
     printf("%s: Gen CC track played: preset CC71 sent %d, CC72 lane %d events (%d values), notes %d, LCD \"%s\"\n",
            ccplay_ok ? "ok  " : "FAIL", presets, lane, distinct, note_ons, line);
     failed |= !ccplay_ok;
+
+    // Rate mode (GP16 +3): GP4 -12 = 4 steps; Step mode (GP16 +1): GP3
+    // selects step 3, knob 1 (GP2) +6 locks CC70 to 80 there (the knob is
+    // 74); played: 80 on step 3, 74 on step 4; CLEAR removes the locks
+    if( EMU_INPUT_ButtonAvailable(seq_hwcfg_button.clear) ) {
+      char rate[41];
+      EMU_INPUT_EncoderAdd(16, 3);
+      run_ms(50);
+      EMU_INPUT_EncoderAdd(4, -12);
+      run_ms(100);
+      EMU_LCD_LineGet(0, 0, line0);
+      EMU_LCD_LineGet(0, 1, rate);
+      int rate_ok = strncmp(line0, "Trk. Rate Evo. Stps Div.", 24) == 0 && strncmp(&rate[15], "   4 1/16", 9) == 0;
+      EMU_INPUT_EncoderAdd(16, 1);
+      run_ms(50);
+      click_button(seq_hwcfg_button.gp[2]);
+      run_ms(50);
+      EMU_INPUT_EncoderAdd(2, 6);
+      run_ms(100);
+      char mode[41];
+      EMU_LCD_LineGet(0, 0, line0);
+      EMU_LCD_LineGet(0, 1, line);
+      EMU_LCD_LineGet(1, 1, mode);
+      gen_locks_t lk;
+      int lv = -1;
+      SEQ_GEN_LocksGet(track, &lk);
+      int set_ok = gen_cc_lock_get(&lk, 2, 0, &lv) && lv == 80 && lk.kind == GEN_LOCKS_CC &&
+        strncmp(line0, "St3   #70", 9) == 0 && strncmp(&line[5], "   80", 5) == 0 && strcmp(&mode[35], "Step ") == 0;
+      EMU_MIDI_TxCaptureStartCC(USB0);
+      EMU_MIDI_TerminalInput("play");
+      run_ms(2500);
+      EMU_MIDI_TerminalInput("stop");
+      run_ms(200);
+      n = EMU_MIDI_TxCaptureGet(notes, 256);
+      int v80 = 0, v74 = 0, order_ok = 1, last = -1;
+      for(int i=0; i<n; ++i) {
+        if( !notes[i].is_cc || notes[i].note != 70 )
+          continue;
+        int v = notes[i].velocity;
+        if( v == 80 ) { ++v80; order_ok &= last != 80; }
+        else if( v == 74 ) { ++v74; order_ok &= last == 80; }
+        else order_ok = 0;
+        last = v;
+      }
+      click_button(seq_hwcfg_button.clear);
+      run_ms(50);
+      SEQ_GEN_LocksGet(track, &lk);
+      int clr_ok = gen_lock_count(&lk, 2) == 0;
+      int ok = rate_ok && set_ok && v80 >= 4 && v74 >= 4 && order_ok && clr_ok;
+      printf("%s: Gen CC step lock: 4 steps %d, step 3 knob 1 = %d, played CC70 80 x%d / 74 x%d (order %d), CLEAR %d, LCD \"%s\" \"%s\"\n",
+             ok ? "ok  " : "FAIL", rate_ok, lv, v80, v74, order_ok, clr_ok, line0, line);
+      failed |= !ok;
+      click_button(seq_hwcfg_button.gp[2]); // step off
+      EMU_INPUT_EncoderAdd(16, -10);       // Value mode
+      run_ms(50);
+      SEQ_GEN_TrackGet(track, &g);
+      g.steps = 16;
+      SEQ_GEN_TrackSet(track, &g);
+    }
 
     // FX: GP6 again; notes 65 and 62 held on bus 1 are the chord (Sort on,
     // Hold off: the default 0x03 is Unsorted + Hold)

@@ -92,6 +92,8 @@ extern s32 SEQ_GEN_PlayedStepGet(u8 track);
 extern u32 SEQ_GEN_PulseCountGet(u8 track);
 extern u32 SEQ_GEN_TickGet(u8 track);
 extern s32 SEQ_GEN_RepeatsStop(u8 track);
+extern s32 SEQ_GEN_Jump(u8 track, u32 seed);
+extern s32 SEQ_GEN_CcStepGet(u8 track);
 extern s32 SEQ_GEN_RepeatsActive(u8 track);
 
 // called from SEQ_CORE_Tick() for tracks in SEQ_CORE_TRKMODE_Gen

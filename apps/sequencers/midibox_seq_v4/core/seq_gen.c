@@ -22,6 +22,7 @@
 #include <mios32.h>
 #include <string.h>
 #include <seq_midi_out.h>
+#include <seq_bpm.h>
 
 #include "seq_gen.h"
 #include "seq_par.h"
@@ -317,9 +318,11 @@ s32 SEQ_GEN_CcTouch(u8 track, u8 knob)
   if( track >= SEQ_CORE_NUM_TRACKS || knob >= GEN_CC_KNOBS )
     return -1;
   gen_cc_t c;
+  gen_track_t gt;
   SEQ_GEN_CcGet(track, &c);
+  SEQ_GEN_TrackGet(track, &gt); // steps and division clock the CC step locks
   MIOS32_IRQ_Disable();
-  u8 value = gen_cc_touch(&c, &cc_state[track], knob, gen_last_tick[track]);
+  u8 value = gen_cc_touch_at(&c, &cc_state[track], &gt, LocksPtr(track), knob, gen_last_tick[track]);
   MIOS32_IRQ_Enable();
   CcSend(track, c.knob[knob].cc, value);
   return 0;
@@ -376,6 +379,29 @@ u32 SEQ_GEN_TickGet(u8 track)
   return gen_rel_tick(&gen_state[track], gen_last_tick[track]);
 }
 
+// CC track: step of the CC step locks played now (-1: stopped)
+s32 SEQ_GEN_CcStepGet(u8 track)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS || !SEQ_BPM_IsRunning() )
+    return -1;
+  gen_track_t gt;
+  SEQ_GEN_TrackGet(track, &gt);
+  return gen_cc_step(&gt, gen_last_tick[track]);
+}
+
+// random start: the next step is a random one, the repeats stop (UI task)
+s32 SEQ_GEN_Jump(u8 track, u32 seed)
+{
+  if( track >= SEQ_CORE_NUM_TRACKS )
+    return -1;
+  gen_track_t gt;
+  SEQ_GEN_TrackGet(track, &gt);
+  MIOS32_IRQ_Disable();
+  gen_jump(&gt, &gen_state[track], seed);
+  MIOS32_IRQ_Enable();
+  return 0;
+}
+
 // stops the running repeats of a track (UI task)
 s32 SEQ_GEN_RepeatsStop(u8 track)
 {
@@ -425,8 +451,9 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
       return 0; // no knobs edited yet
     gen_cc_event_t *ev = (gen_cc_event_t *)tick_events; // same size, reused
     gen_last_tick[track] = rel_tick / TICKS_PER_GEN_TICK;
-    int num = gen_cc_tick(cc, &cc_state[track], gen_last_tick[track], ev,
-			  (SEQ_GEN_MAX_EVENTS * sizeof(gen_event_t)) / sizeof(gen_cc_event_t));
+    // steps and division of the track clock the CC step locks
+    int num = gen_cc_tick_at(cc, &cc_state[track], gt, LocksPtr(track), gen_last_tick[track], ev,
+			     (SEQ_GEN_MAX_EVENTS * sizeof(gen_event_t)) / sizeof(gen_cc_event_t));
     if( muted )
       return 0;
     seq_robotize_flags_t robotize_flags;

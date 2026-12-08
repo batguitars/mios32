@@ -73,13 +73,18 @@ from a V4+ pattern stays silent there.
                   still held to keep the changes instead. Tracks whose
                   pattern was changed meanwhile are not restored. On other
                   pages LIVE switches live forwarding as usual.
-  COPY/PASTE/CLEAR  as on other pages: the whole track. PASTE takes all
-                  Gen data along when the destination is a Gen track. With
-                  the Options page item "Paste and Clear button will
-                  modify" on "Complete Track" the destination becomes a
-                  Gen track; with "Only Steps" the track mode is not
-                  pasted, so paste onto a Gen track. CLEAR removes the Gen
-                  data (the track plays the defaults); with "Complete
+  CLEAR           random start ("glitch") of the selected Gen tracks: the
+                  next step is a random one, the Length (Cycle view)
+                  counts from there, running repeats stop. CC view, Step
+                  mode: removes step locks (see Gen CC tracks). MENU +
+                  CLEAR works as on other pages.
+  COPY/PASTE/CLEAR  on other pages (e.g. Edit): the whole track. PASTE
+                  takes all Gen data along when the destination is a Gen
+                  track. With the Options page item "Paste and Clear
+                  button will modify" on "Complete Track" the destination
+                  becomes a Gen track; with "Only Steps" the track mode is
+                  not pasted, so paste onto a Gen track. CLEAR removes the
+                  Gen data (the track plays the defaults); with "Complete
                   Track" it also becomes a normal track again.
 
 
@@ -200,6 +205,8 @@ from a V4+ pattern stays silent there.
                   left out. Positive: single notes are left out.
   GP9  Phase      the seed of the probability pattern (0-255); the same
                   phase gives the same pattern every loop
+  GP16 (button)   a new random phase: other notes are left out (in cycle
+                  edit: the phase of the edited slot)
 
   The right LCD shows the velocity of the steps (0-9).
 
@@ -218,13 +225,20 @@ from a V4+ pattern stays silent there.
                     Copy   press the source, then the destination
                   Only the slots up to Cycles respond. Lowering Cycles
                   below the edited slot ends the edit.
+  GP5  Length     Off, 1/16, 1/8, 1/4, 1/2 bar or 1-64 bars: the track
+                  starts again from step 1 after this time, also in the
+                  middle of its steps (e.g. 16 steps with Length 1/4 bar
+                  play steps 1-4; 5 steps with Length 1 bar give a
+                  polymeter that restarts every bar). Each restart is a
+                  loop: the next cycle plays. The same in all cycles and
+                  steps; it applies to all selected Gen tracks.
 
   While a slot is edited, all views show and change that slot's values
   ("CyN"). With Edit = Off, changes apply to all cycles relatively (a cycle
   with Velocity 90 on a track with 100 gets 95 when the track goes to 105;
   changed note menus stay as they are).
-  Up to 48 changed values are shared by all slots. Manual pulses and the
-  user scale are the same in all cycles.
+  Up to 48 changed values are shared by all slots. Manual pulses, the user
+  scale and the Length are the same in all cycles.
 
 
 + Random view
@@ -248,9 +262,12 @@ from a V4+ pattern stays silent there.
   GP6  Evolution  chance that a lane value is replaced while playing
                   (all lanes of the track)
   GP7  Rate       how fast the rate lanes move (all lanes of the track)
+  GP8  Lock       On: the lane keeps its values (no evolution, and GP16
+                  doesn't change them)
 
-  GP buttons 1-14 select the lane, GP16 makes new lane values. LEDs: lanes
-  in use; the selected one flashes. The right LCD shows the lane (0-9).
+  GP buttons 1-14 select the lane, GP16 makes new lane values (not for
+  locked lanes). LEDs: lanes in use; the selected one flashes. The right
+  LCD shows the lane (0-9).
 
 
 + BLM
@@ -285,12 +302,28 @@ from a V4+ pattern stays silent there.
   GP2-GP15  the 14 knobs
   GP16      what the knobs edit: Value (sent at once), CC# (controller
             number), Rand. (random amount, -100..100; negative inverts),
-            Phase, Slew, Rate (GP2: rate, GP3: evolution of all lanes)
+            Phase, Slew, Rate (GP2: rate, GP3: evolution of all lanes,
+            GP4: steps, GP5: division of the step locks), Step (the knob
+            values locked to a step, see below)
 
   GP buttons 2-15 mark a knob as preset: its value is sent when the track
   starts. GP16 (button) sends the presets now. LEDs: preset knobs.
   With a random amount, a knob moves with its lane; only changed values
   are sent. The CC data is stored with the track (layer offset 128).
+
+  Step locks: a CC track runs through its steps (Rate mode: GP4 Steps,
+  GP5 Division; 16 x 1/16 by default) and can lock knob values to steps.
+  In the Step mode the GP buttons select the step (again: off; "StN"
+  instead of "Trk."; step views as usual for tracks over 16 steps); the
+  knobs show and set its values ("--": the knob's own value plays). The
+  first turn starts from the knob's own value; turning below 0 removes the
+  lock. On a locked step the knob sends the locked value (its random lane
+  moves around it), afterwards its own value again. LEDs: steps with locks,
+  the selected step flashes, the playing step is inverted. CLEAR removes
+  the locks of the selected step, with no step selected those of all
+  steps. Up to 64 locks per track; a track that still has note step locks
+  (from before it became a CC track) takes no CC locks until they are
+  cleared.
 
 
 + Gen FX tracks
@@ -304,4 +337,4 @@ from a V4+ pattern stays silent there.
 + Not yet / open
 
   - Not tested on hardware yet (only in the Linux emulator).
-  - Per-step locks of CC values; FX pass-through without pulses.
+  - FX pass-through without pulses.

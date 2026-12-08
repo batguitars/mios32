@@ -46,31 +46,42 @@
  *   their velocities.
  *
  * Groove: GP encoders 1-9 edit groove template, accent, groove length,
- *   micro timing and its subdivision, delay, probability and its phase. The
- *   right LCD shows the velocity of the steps (0-9).
+ *   micro timing and its subdivision, delay, probability and its phase. GP
+ *   button 16 picks a new phase (other notes are silenced). The right LCD
+ *   shows the velocity of the steps (0-9).
  *
- * Cycle: GP encoders 1-4: number of cycles, cycle edit slot (Off, 1-16) and
- *   what the GP buttons do with slots 1-16: Edit (select the slot to edit),
- *   Mute, Clear or Copy (source, then destination). While a slot is edited
- *   all views show and change its parameters ("CyN" instead of "Trk.");
- *   outside of cycle edit, changes apply to all cycles relatively. Manual
- *   pulses and the user scale are the same in all cycles.
+ * Cycle: GP encoders 1-5: number of cycles, cycle edit slot (Off, 1 up to
+ *   Cycles), what the GP buttons do with the slots: Edit (select the slot
+ *   to edit), Mute, Clear or Copy (source, then destination), and the
+ *   length (the track restarts after it: Off, 1/16 bar .. 64 bars; each
+ *   restart is a loop). While a slot is edited all views show and change
+ *   its parameters ("CyN" instead of "Trk."); outside of cycle edit,
+ *   changes apply to all cycles relatively. Manual pulses, the user scale
+ *   and the length are the same in all cycles.
+ *
+ * CLEAR: random start of the selected Gen tracks (the next step is a random
+ *   one, the length counts from there, the repeats stop).
  *
  * CC tracks (type "Gen CC", GP6 again in the Track Mode page): the page
  *   shows the CC view only. GP encoders 2-15 are the 14 knobs, GP16 selects
  *   what they edit: Value (sent at once), CC number, random amount, phase,
- *   slew, or rate and evolution of the lanes (GP2/GP3). GP buttons 2-15
- *   toggle the preset flag of a knob (sent when the track starts), GP16
- *   sends the presets now. LEDs: preset knobs.
+ *   slew, Rate (rate and evolution of the lanes, steps and division of the
+ *   step locks: GP2-GP5) or Step (the knob values locked to a step). GP
+ *   buttons 2-15 toggle the preset flag of a knob (sent when the track
+ *   starts), GP16 sends the presets now. LEDs: preset knobs. In the Step
+ *   mode the GP buttons select the step instead (again: off; LEDs: steps
+ *   with locks, playhead), the knobs set its values (below 0: no lock),
+ *   CLEAR removes the locks of the step (no step selected: of all steps).
  *
  * FX tracks: the notes held on the track's bus (Track Mode page: Bus,
  *   Hold, Sort) replace the pitch menu; the pitch view shows them.
  *
- * Random: GP encoders 2-7 edit the lane (target), its amount (-100..100,
- *   the sign selects the behaviour, e.g. mono/poly), phase and slew, and
- *   the evolution and rate of all lanes of the track. GP buttons 1-14
- *   select the lane, GP16 makes new lane values. LEDs: lanes in use, the
- *   selected one flashes. The right LCD shows the lane values (0-9).
+ * Random: GP encoders 2-8 edit the lane (target), its amount (-100..100,
+ *   the sign selects the behaviour, e.g. mono/poly), phase and slew, the
+ *   evolution and rate of all lanes of the track, and the lock of the lane
+ *   (its values stay: no evolution, no new values). GP buttons 1-14 select
+ *   the lane, GP16 makes new lane values. LEDs: lanes in use, the selected
+ *   one flashes. The right LCD shows the lane values (0-9).
  *
  * ==========================================================================
  *
@@ -128,6 +139,7 @@ s32 SEQ_UI_GEN_TempButton(s32 depressed) { return -1; }
 s32 SEQ_UI_GEN_BlmUpdate(void) { return 0; }
 s32 SEQ_UI_GEN_BlmLeds(u8 track, u16 *green, u16 *red) { return 0; }
 s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui) { return -1; }
+s32 SEQ_UI_GEN_ClearButton(s32 depressed) { return -1; }
 
 #else /* MBSEQV4P */
 
@@ -207,19 +219,21 @@ s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui) { return -1; 
 #define ITEM_G_PHASE       8
 
 // cycle view (ITEM_GXTY is item 0 as well)
-#define NUM_CYCLE_ITEMS    4
+#define NUM_CYCLE_ITEMS    5
 #define ITEM_C_CYCLES      1
 #define ITEM_C_EDIT        2
 #define ITEM_C_ACTION      3
+#define ITEM_C_LENGTH      4
 
 // random view
-#define NUM_RANDOM_ITEMS   7
+#define NUM_RANDOM_ITEMS   8
 #define ITEM_R_TARGET      1
 #define ITEM_R_AMOUNT      2
 #define ITEM_R_PHASE       3
 #define ITEM_R_SLEW        4
 #define ITEM_R_EVOLUTION   5
 #define ITEM_R_RATE        6
+#define ITEM_R_LOCK        7
 
 // CC view: item 0 = track, 1..14 = knobs, 15 = mode
 #define NUM_CC_ITEMS       16
@@ -230,7 +244,8 @@ s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui) { return -1; 
 #define CC_PHASE           3
 #define CC_SLEW            4
 #define CC_RATE            5
-#define NUM_CC_MODES       6
+#define CC_STEP            6
+#define NUM_CC_MODES       7
 
 #define ACTION_EDIT        0
 #define ACTION_MUTE        1
@@ -269,6 +284,7 @@ static u8 random_target = GEN_R_PITCH; // lane shown in the random view
 static u8 step_mode = STEP_PULSE; // what the GP buttons do in the rhythm view
 static s8 edit_step = -1;        // step edited (locks), -1: none
 static u8 cc_mode = CC_VALUE;    // what the knobs edit in the CC view
+static s8 cc_step = -1;          // CC view, Step mode: step edited, -1: none
 static u8 select_held;           // SELECT held: GP1-8 select the view
 static u8 select_used;           // a view was selected while SELECT was held
 
@@ -289,7 +305,7 @@ static const char view_names[NUM_VIEWS][6] = {
   "Rhy. ", "Pitch", "Voice", "Phr. ", "Rep. ", "Grv. ", "Cyc. ", "Rnd. "
 };
 
-static const char cc_mode_names[NUM_CC_MODES][6] = { "Value", " CC# ", "Rand.", "Phase", "Slew ", "Rate " };
+static const char cc_mode_names[NUM_CC_MODES][6] = { "Value", " CC# ", "Rand.", "Phase", "Slew ", "Rate ", "Step " };
 
 static const char step_mode_names[NUM_STEP_MODES][6] = { "Pulse", " Lock", "Retr.", "Clear" };
 
@@ -646,10 +662,29 @@ static s32 LED_Handler(u16 *gp_leds)
   }
 
   if( CcView() ) {
+    u16 leds = 0;
+    if( cc_mode == CC_STEP ) {
+      // steps with locks, the edited one flashes, the playhead inverted
+      gen_track_t gt;
+      gen_locks_t l;
+      SEQ_GEN_TrackGet(visible_track, &gt);
+      SEQ_GEN_LocksGet(visible_track, &l);
+      u16 offset = ViewOffset();
+      int i;
+      for(i=0; i<16; ++i)
+	if( offset + i < gt.steps && l.kind == GEN_LOCKS_CC && gen_lock_count(&l, (u8)(offset + i)) )
+	  leds |= 1 << i;
+      if( cc_step >= offset && cc_step < offset + 16 && ui_cursor_flash )
+	leds ^= 1 << (cc_step - offset);
+      s32 played = SEQ_GEN_CcStepGet(visible_track);
+      if( played >= offset && played < offset + 16 )
+	leds ^= 1 << (played - offset);
+      *gp_leds = leds;
+      return 0;
+    }
     // preset knobs
     gen_cc_t c;
     SEQ_GEN_CcGet(visible_track, &c);
-    u16 leds = 0;
     int k;
     for(k=0; k<GEN_CC_KNOBS; ++k)
       if( c.knob[k].flags & GEN_CC_PRESET )
@@ -758,6 +793,50 @@ static s32 LED_Handler(u16 *gp_leds)
 static u8 Flash(u8 item);
 static void PrintGxTyItem(void);
 
+// CC view, Step mode: the knob value locked to the edited step of all
+// selected Gen CC tracks; below 0 removes the lock
+static s32 CcLockEncoder(u8 knob, s32 incrementer)
+{
+  if( cc_step < 0 ) {
+    SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Step locks:", "select a step (GP)");
+    return 0;
+  }
+  u8 changed = 0;
+  u8 track;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) || GenKind(track) != GEN_KIND_CC )
+      continue;
+    gen_cc_t c;
+    gen_locks_t l;
+    int value;
+    SEQ_GEN_CcGet(track, &c);
+    SEQ_GEN_LocksGet(track, &l);
+    // not locked yet: from the knob's own value
+    if( !gen_cc_lock_get(&l, (u8)cc_step, knob, &value) )
+      value = c.knob[knob].value + incrementer;
+    else
+      value += incrementer;
+    if( value < 0 ) {
+      gen_cc_lock_unset(&l, (u8)cc_step, knob);
+    } else {
+      s32 status = gen_cc_lock_set(&l, (u8)cc_step, knob, value > 127 ? 127 : value);
+      if( status == -3 ) {
+	SEQ_UI_Msg(SEQ_UI_MSG_USER, 1500, "Note step locks: CLEAR", "with no step clears");
+	continue;
+      }
+      if( status < 0 ) {
+	SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Step locks:", "memory full!");
+	continue;
+      }
+    }
+    SEQ_GEN_LocksSet(track, &l);
+    SEQ_GEN_CcSet(track, &c); // the knobs play from now on (also if never edited)
+    SEQ_GEN_CcTouch(track, knob); // live
+    changed = 1;
+  }
+  return changed;
+}
+
 static s32 CcEncoder(s32 incrementer)
 {
   if( ui_selected_item == ITEM_CC_MODE ) {
@@ -767,6 +846,8 @@ static s32 CcEncoder(s32 incrementer)
   u8 knob = ui_selected_item - 1;
   if( knob >= GEN_CC_KNOBS )
     return 0;
+  if( cc_mode == CC_STEP )
+    return CcLockEncoder(knob, incrementer);
 
   // all selected Gen CC tracks
   u8 changed = 0;
@@ -785,12 +866,24 @@ static s32 CcEncoder(s32 incrementer)
       break;
     case CC_PHASE:  n->lane.phase = IncValue(n->lane.phase, 0, GEN_LANE_STEPS - 1, incrementer, 1); break;
     case CC_SLEW:   n->lane.slew = IncValue(n->lane.slew, 0, 100, incrementer, 0); break;
-    default: // CC_RATE: knob 1 = rate, knob 2 = evolution
+    default: // CC_RATE: knob 1 = rate, knob 2 = evolution, knobs 3/4 =
+	     // steps and division of the step locks
       if( knob == 0 )
 	c.rate = IncValue(c.rate, 0, GEN_DIV_FREE - 1, incrementer, 0);
       else if( knob == 1 )
 	c.evolution = IncValue(c.evolution, 0, 100, incrementer, 0);
-      else
+      else if( knob == 2 || knob == 3 ) {
+	gen_track_t gt;
+	SEQ_GEN_TrackGet(track, &gt);
+	if( knob == 2 )
+	  gt.steps = IncValue(gt.steps, GEN_MIN_STEPS, GEN_MAX_STEPS, incrementer, 0);
+	else
+	  gt.division = IncValue(gt.division, 0, GEN_DIV_FREE - 1, incrementer, 0);
+	gen_track_sanitize(&gt);
+	SEQ_GEN_TrackSet(track, &gt);
+	changed = 1;
+	continue;
+      } else
 	continue;
     }
     SEQ_GEN_CcSet(track, &c);
@@ -804,6 +897,16 @@ static s32 CcEncoder(s32 incrementer)
 static s32 CcButton(u8 button)
 {
   u8 track;
+  if( cc_mode == CC_STEP ) {
+    // select the step whose knob values are edited, again: off
+    gen_track_t gt;
+    SEQ_GEN_TrackGet(SEQ_UI_VisibleTrackGet(), &gt);
+    u16 step = ViewOffset() + button;
+    if( step >= gt.steps )
+      return 0;
+    cc_step = (cc_step == step) ? -1 : (s8)step;
+    return 1;
+  }
   if( button == 15 ) { // GP16: send the presets now
     for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track)
       if( SEQ_UI_IsSelectedTrack(track) && IsGenTrack(track) && GenKind(track) == GEN_KIND_CC )
@@ -833,16 +936,25 @@ static void LCD_Cc(u8 visible_track)
   // <--------------------------------------><-------------------------------------->
   // Trk.  #70  #71  #72  #73  #74  #75  #76  #77  #78  #79  #80  #81  #82  #83 Mode
   // G1T1   64  *64  100    0   64   64   64   64   64   64   64   64   64   64 Value
+  // Step mode: "St5 " instead of "Trk.", the values locked to the step
+  // ("--": the knob's own value)
   int k;
   gen_cc_t c;
+  gen_track_t gt;
+  gen_locks_t l;
   SEQ_GEN_CcGet(visible_track, &c);
+  SEQ_GEN_TrackGet(visible_track, &gt);
+  SEQ_GEN_LocksGet(visible_track, &l);
 
   SEQ_LCD_CursorSet(0, 0);
-  if( cc_mode == CC_RATE ) {
-    SEQ_LCD_PrintString("Trk. Rate Evo.");
-    SEQ_LCD_PrintSpaces(61);
-  } else {
+  if( cc_mode == CC_STEP && cc_step >= 0 )
+    SEQ_LCD_PrintFormattedString("St%-2d ", cc_step + 1);
+  else
     SEQ_LCD_PrintString("Trk. ");
+  if( cc_mode == CC_RATE ) {
+    SEQ_LCD_PrintString("Rate Evo. Stps Div.");
+    SEQ_LCD_PrintSpaces(51);
+  } else {
     for(k=0; k<GEN_CC_KNOBS; ++k)
       SEQ_LCD_PrintFormattedString(" #%-3d", c.knob[k].cc);
   }
@@ -868,11 +980,22 @@ static void LCD_Cc(u8 visible_track)
       break;
     case CC_PHASE:  SEQ_LCD_PrintFormattedString("  %3d", n->lane.phase); break;
     case CC_SLEW:   SEQ_LCD_PrintFormattedString(" %3d%%", n->lane.slew); break;
+    case CC_STEP: {
+      int value;
+      if( cc_step >= 0 && gen_cc_lock_get(&l, (u8)cc_step, k, &value) )
+	SEQ_LCD_PrintFormattedString(" %c%3d", p, value);
+      else
+	SEQ_LCD_PrintFormattedString(" %c --", p);
+    } break;
     default:
       if( k == 0 )
 	SEQ_LCD_PrintFormattedString(" %s", division_names[c.rate < GEN_DIV_COUNT ? c.rate : 0]);
       else if( k == 1 )
 	SEQ_LCD_PrintFormattedString(" %3d%%", c.evolution);
+      else if( k == 2 )
+	SEQ_LCD_PrintFormattedString("  %2d ", gt.steps);
+      else if( k == 3 )
+	SEQ_LCD_PrintFormattedString("%s ", division_names[gt.division < GEN_DIV_COUNT ? gt.division : 0]);
       else
 	SEQ_LCD_PrintSpaces(5);
     }
@@ -949,6 +1072,21 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
       cycle_action = IncValue(cycle_action, 0, NUM_ACTIONS - 1, incrementer, 0);
       copy_source = -1;
       return 1;
+    case ITEM_C_LENGTH:
+      // the same in all cycles and steps: stored in the track
+      for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+	if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
+	  continue;
+	gen_track_t gt;
+	SEQ_GEN_TrackGet(track, &gt);
+	u8 length = IncValue(gt.length, GEN_LENGTH_OFF, GEN_LENGTH_MAX, incrementer, 0);
+	if( length != gt.length ) {
+	  gt.length = length;
+	  SEQ_GEN_TrackSet(track, &gt);
+	  changed = 1;
+	}
+      }
+      return changed;
     }
     return 0;
   }
@@ -987,6 +1125,9 @@ static s32 Encoder_Handler(seq_ui_encoder_t encoder, s32 incrementer)
 	break;
       case ITEM_R_RATE:
 	r.rate = IncValue(r.rate, 0, GEN_DIV_FREE - 1, incrementer, 0);
+	break;
+      case ITEM_R_LOCK:
+	gen_random_set_lock(&r, random_target, incrementer > 0);
 	break;
       default:
 	continue;
@@ -1049,6 +1190,16 @@ static s32 KeyboardButton(u8 visible_track, u8 key)
   if( note > 127 )
     return 0;
   return EditTrack(visible_track, ToggleNote, note);
+}
+
+// a new probability phase (arg: a random value), differs from the old one
+static s32 NewProbPhase(gen_track_t *gt, s32 arg)
+{
+  u8 phase = (u8)arg;
+  if( phase == gt->prob_phase )
+    ++phase;
+  gt->prob_phase = phase;
+  return 1;
 }
 
 static s32 CycleButton(u8 slot)
@@ -1174,7 +1325,22 @@ static s32 Button_Handler(seq_ui_button_t button, s32 depressed)
     }
     if( view == VIEW_PITCH )
       return KeyboardButton(visible_track, (u8)button);
-    if( view == VIEW_VOICE || view == VIEW_PHRASE || view == VIEW_GROOVE )
+    if( view == VIEW_GROOVE ) {
+      if( button != SEQ_UI_BUTTON_GP16 )
+	return 0;
+      // a new probability phase for all selected Gen tracks (or their
+      // edited cycle)
+      u8 track;
+      for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+	if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) )
+	  continue;
+	u32 seed = MIOS32_TIMESTAMP_Get() * 2654435761u ^ (track * 0x9e37u);
+	EditTrack(track, NewProbPhase, (s32)(seed >> 24));
+      }
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Probability:", "new phase");
+      return 1;
+    }
+    if( view == VIEW_VOICE || view == VIEW_PHRASE )
       return 0;
     if( view == VIEW_CYCLE )
       return CycleButton((u8)button);
@@ -1613,7 +1779,7 @@ static void LCD_Groove(const gen_track_t *gt)
 
   SEQ_LCD_CursorSet(0, 0);
   SEQ_LCD_PrintString("Trk. Grv. Acc. Bars Tim. Mult Dly. Prob ");
-  SEQ_LCD_PrintString("Phs.  Velocity of the steps (0-9)       ");
+  SEQ_LCD_PrintString("Phs.  Velocity of the steps (0-9)  New  ");
 
   SEQ_LCD_CursorSet(0, 1);
   PrintGxTyItem();
@@ -1758,8 +1924,8 @@ static void LCD_Cycle(u8 visible_track)
   // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
   // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
   // <--------------------------------------><-------------------------------------->
-  // Trk. Cyc. Edit Act. Now  Used           v   e
-  // G1T1    4    2 Edit    1 12/48          * o * M . . . . . . . . . . . .
+  // Trk. Cyc. Edit Act. Len. Now  Used      v   e
+  // G1T1    4    2 Edit    4    1 12/48     * o * M . . . . . . . . . . . .
 
   int i;
   gen_cycles_t c;
@@ -1767,7 +1933,7 @@ static void LCD_Cycle(u8 visible_track)
   int now = SEQ_BPM_IsRunning() ? SEQ_GEN_CycleCurrentGet(visible_track) : -1;
 
   SEQ_LCD_CursorSet(0, 0);
-  SEQ_LCD_PrintString("Trk. Cyc. Edit Act. Now  Used          ");
+  SEQ_LCD_PrintString("Trk. Cyc. Edit Act. Len. Now  Used     ");
   SEQ_LCD_PrintChar(' ');
   for(i=0; i<16; ++i) {
     char ch = ' ';
@@ -1799,13 +1965,23 @@ static void LCD_Cycle(u8 visible_track)
   else
     SEQ_LCD_PrintString(action_names[cycle_action]);
 
+  if( Flash(ITEM_C_LENGTH) )
+    SEQ_LCD_PrintSpaces(5);
+  else {
+    gen_track_t gt;
+    char name[6];
+    SEQ_GEN_TrackGet(visible_track, &gt);
+    gen_length_name(gt.length, name);
+    SEQ_LCD_PrintFormattedString("%5s", name);
+  }
+
   if( now < 0 )
     SEQ_LCD_PrintString("   - ");
   else
     SEQ_LCD_PrintFormattedString(" %3d ", now + 1);
 
   SEQ_LCD_PrintFormattedString("%2d/%d", c.count, GEN_MAX_CYCLE_EDITS);
-  SEQ_LCD_PrintSpaces(10);
+  SEQ_LCD_PrintSpaces(5);
 
   // slots: '*' edited, 'o' active, 'M' muted, '.' inactive
   SEQ_LCD_PrintChar(' ');
@@ -1827,8 +2003,8 @@ static void LCD_Random(u8 visible_track)
   // 00000000001111111111222222222233333333330000000000111111111122222222223333333333
   // 01234567890123456789012345678901234567890123456789012345678901234567890123456789
   // <--------------------------------------><-------------------------------------->
-  // Trk. Lane Amnt Phs. Slew Evo. Rate      Pitch lane (cycle),  3 lanes used
-  // G1T1 Pitch -100   3   50%   0% 1/16       2 9 0>4 7 1 8 3 5 5 0 9 2 6 1 7  New
+  // Trk. Lane Amnt Phs. Slew Evo. Rate Lock Pitch lane (cycle),  3 lanes used
+  // G1T1 Pitch -100   3   50%   0% 1/16  Off  2 9 0>4 7 1 8 3 5 5 0 9 2 6 1 7  New
 
   int i;
   gen_random_t r;
@@ -1837,7 +2013,7 @@ static void LCD_Random(u8 visible_track)
   int amount = gen_random_amount(&r, random_target);
 
   SEQ_LCD_CursorSet(0, 0);
-  SEQ_LCD_PrintString("Trk. Lane Amnt Phs. Slew Evo. Rate      ");
+  SEQ_LCD_PrintString("Trk. Lane Amnt Phs. Slew Evo. Rate Lock ");
   SEQ_LCD_PrintFormattedString("%-5s lane (%s), %2d lanes used       ",
 			       gen_random_name(random_target),
 			       gen_random_is_cycle(random_target) ? "cycle" : "rate ",
@@ -1878,7 +2054,10 @@ static void LCD_Random(u8 visible_track)
   else
     SEQ_LCD_PrintFormattedString(" %s", division_names[r.rate < GEN_DIV_COUNT ? r.rate : 0]);
 
-  SEQ_LCD_PrintSpaces(5);
+  if( Flash(ITEM_R_LOCK) )
+    SEQ_LCD_PrintSpaces(5);
+  else
+    SEQ_LCD_PrintString(gen_random_locked(&r, random_target) ? "  On " : "  Off");
 
   // lane values 0-9, the playing lane step as '>'
   int now = SEQ_BPM_IsRunning() ? SEQ_GEN_RandomPosGet(visible_track, random_target) : -1;
@@ -2091,6 +2270,48 @@ s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui)
   if( step < gt.steps )
     TogglePulse(track, &gt, (u8)step);
   return 0;
+}
+
+
+/////////////////////////////////////////////////////////////////////////////
+// CLEAR on the Gen page (called from seq_ui.c): random start of the
+// selected Gen tracks; CC view in the Step mode: removes the step locks of
+// the edited step (none: of all steps)
+/////////////////////////////////////////////////////////////////////////////
+s32 SEQ_UI_GEN_ClearButton(s32 depressed)
+{
+  if( depressed )
+    return 1;
+  u8 track;
+
+  if( CcView() ) {
+    if( cc_mode != CC_STEP )
+      return 1;
+    for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+      if( !SEQ_UI_IsSelectedTrack(track) || !IsGenTrack(track) || GenKind(track) != GEN_KIND_CC )
+	continue;
+      gen_locks_t l;
+      SEQ_GEN_LocksGet(track, &l);
+      if( cc_step >= 0 ) {
+	gen_lock_clear(&l, (u8)cc_step);
+      } else {
+	gen_locks_init(&l);
+      }
+      SEQ_GEN_LocksSet(track, &l);
+    }
+    if( cc_step >= 0 )
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Step locks", "cleared");
+    else
+      SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "All step locks", "cleared");
+    return 1;
+  }
+
+  u32 seed = MIOS32_TIMESTAMP_Get() * 2654435761u;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track)
+    if( SEQ_UI_IsSelectedTrack(track) && IsGenTrack(track) && GenKind(track) != GEN_KIND_CC )
+      SEQ_GEN_Jump(track, seed ^ (track * 0x9e3779b1u));
+  SEQ_UI_Msg(SEQ_UI_MSG_USER, 1000, "Random start", "");
+  return 1;
 }
 
 

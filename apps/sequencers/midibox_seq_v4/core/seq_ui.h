@@ -401,6 +401,7 @@ extern s32 SEQ_UI_TRKEUCLID_Init(u32 mode);
 extern s32 SEQ_UI_GEN_Init(u32 mode);
 extern s32 SEQ_UI_GEN_TempActive(void);
 extern s32 SEQ_UI_GEN_TempButton(s32 depressed);
+extern s32 SEQ_UI_GEN_ClearButton(s32 depressed);
 extern s32 SEQ_UI_GEN_BlmUpdate(void);
 extern s32 SEQ_UI_GEN_BlmLeds(u8 track, u16 *green, u16 *red);
 extern s32 SEQ_UI_GEN_BlmButton(u8 track, u8 pin, u8 depressed, u8 no_ui);
