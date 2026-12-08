@@ -1,0 +1,241 @@
+
+++++++++++++++++++++
+ GEN TRACKS
+++++++++++++++++++++
+
+Status: first draft (2026-12-08), branch feature/gen-track. Not yet tested
+on hardware. Open items are listed at the end.
+
+
+A Gen track does not play programmed steps. It is described by a small set
+of parameters (steps, pulses, division, a menu of notes, a style, ...) and
+generates its notes live while the sequencer runs. Change a parameter and
+the next notes follow it. The generator itself is the "libgen" library
+(apps/sequencers/midibox_seq_v4/libgen, MIT licence), which the PER|FORMER
+fork uses as well.
+
+Each pattern of a Gen track has its own set of parameters; they are saved
+with the track in the pattern bank.
+
+
++ Making a Gen track
+
+  - Open the Track Mode page and press GP6 ("Gen"). The track is now a Gen
+    track (">Gen<").
+  - Press GP6 again to switch the type: Gen (notes) -> Gen CC -> Gen FX ->
+    Gen. All selected Gen tracks change together.
+  - The notes go to the track's MIDI port and channel (Track Event page),
+    like on a normal track.
+  - Open the Gen page from the MENU page list (entry "Gen"). Its parameters
+    apply to all selected Gen tracks.
+
+  The generator starts on the next bar.
+
+
++ The Gen page
+
+  The page has eight views; SELECT switches to the next one:
+
+    Rhythm -> Pitch -> Voice -> Phrase -> Repeat -> Groove -> Cycle -> Random
+
+  GP encoder 1 always shows the track ("G1T1"). The other encoders edit the
+  parameters of the view; the right LCD shows a preview of what will play
+  (notes, repeats, velocities, lanes) or the step view.
+
+  The left LCD shows "Trk." when the edits go to the whole track, "CyN" when
+  cycle slot N is edited (Cycle view) and "StN" when the locks of step N are
+  edited (Rhythm view, step mode Lock).
+
+
++ Rhythm view
+
+  GP2  Steps      1-64
+  GP3  Pulses     0-Steps: Euclidean pulses spread over the steps
+  GP4  Rotate     shifts the pulses by 0..Steps-1 steps
+  GP5  Division   1/1 .. 1/64, triplets 1/3 .. 1/48, or Free
+  GP6  Free Div.  the free division in ticks (when Division = Free)
+  GP7  Velocity   1-127
+  GP8  Sustain    note length in % of the step
+  GP9  Step mode  what GP buttons 1-16 do with the 16 steps on screen:
+
+         Pulse   add or remove a pulse by hand (manual pulses). LEDs: the
+                 pulses and the playhead.
+         Lock    select the step whose locks are edited; press again to
+                 leave. While a step is selected, every view shows and
+                 changes the values locked to that step. LEDs: steps with
+                 locks.
+         Retr.   toggle a retrigger step: the style, phrase, groove and the
+                 random rate lanes start again on that step.
+         Clear   remove all locks of the step.
+
+  The step view shows 'L' on steps with locks and 'R' on retrigger steps.
+  A step's locks apply until the next step; the repeats of a pulse keep
+  the locks of the step they started on.
+
+  Lockable: velocity, sustain, scale, root, transpose, style, poly/mono,
+  voicing, repeats, repeat time, ramp, pace, range, accent, probability and
+  the note menu (as a whole). Not lockable: steps, pulses, rotate, division,
+  the phrase and groove shapes, timing, delay.
+
+
++ Pitch view
+
+  GP2  Scale      Chrom, Major, Minor, Penta, Hiraj, Iwato, Tetra, User
+  GP3  Root       C .. B
+  GP4  Transpose  +/-24 scale steps
+  GP5  Harmony    moves one note of the chord per turn, smallest move first
+                  (round robin over the notes)
+  GP6  Octave     octave of the keyboard (GP buttons 1-12)
+  GP7  Keys       Menu: the keyboard adds/removes notes of the note menu
+                  Scale: the keyboard adds/removes degrees of the user
+                  scale (relative to the root)
+
+  GP buttons 1-12 are a one-octave keyboard, GP15/GP16 move it one octave
+  down/up. The note menu holds 1-8 notes; all of them play together on each
+  pulse (a chord), unless the Voice view selects Mono.
+
+
++ Voice view
+
+  GP2  Style      how Voicing changes the chord from pulse to pulse:
+                    Fixed   always inverted by Voicing steps
+                    Ramp    inversion 0, 1, .. Voicing, then again
+                    Climb   the whole chord 0, 1, .. Voicing octaves up,
+                            then again
+                    RmpUD   Ramp back and forth
+                    ClmUD   Climb back and forth
+  GP3  Poly/Mono  Poly: the whole chord per pulse. Mono: one note per pulse
+                  (an arpeggio over the chord)
+  GP4  Voicing    +/-16: inversion steps (Fixed, Ramp) or octaves (Climb)
+  GP5  Direction  Mono: Up or Down through the chord
+
+  The right LCD shows the notes of the next pulses.
+
+
++ Phrase view
+
+  GP2  Phrase     the shape added to the notes over the phrase:
+                    Cad1  I - iii - V - I        (with a range of 4)
+                    Cad2  I - IV - V - IV - I
+                    Cad3  changes every half bar
+                    Cad4  V - IV - iii - I
+                    Saw, Tri, Sine, Pulse (LFO shapes)
+  GP3  Range      +/-24 scale steps: depth of the shape (0 = off)
+  GP4  Bars       length of the phrase, 1-64 bars
+
+  The right LCD shows the offset over the phrase and the current position.
+
+
++ Repeat view
+
+  The note repeater plays every pulse again a number of times.
+
+  GP2  Repeats    0-48, or Inf (repeat until the next pulse)
+  GP3  Time       the interval: a division (like Division in the Rhythm
+                  view) or Free
+  GP4  Free Time  the free interval in ticks
+  GP5  Ramp       velocity change per repeat, +/-64
+  GP6  Pace       +: each interval longer (decelerate, up to x1.5),
+                  -: each interval shorter (accelerate, down to x0.5)
+  GP7  Mode       Choke: a new pulse stops the repeats of the last one
+                  Tail: repeats go on (up to 4 chains at once)
+  GP16 (button)   stops all running repeats now
+
+  The right LCD shows when the repeats play and their velocities.
+
+
++ Groove view
+
+  GP2  Groove     velocity profile: Beat, Funk, Clave, Shufl (per step) or
+                  Saw, Tri, Sine, Pulse (over Groove Bars)
+  GP3  Accent     +/-100 %: how strongly the profile changes the velocity
+                  (negative inverts it)
+  GP4  Bars       length of the LFO profiles, 1-64 bars
+  GP5  Timing     +/-100 %: moves every 2nd subdivision later (+) or
+                  earlier (-), up to half a subdivision (swing)
+  GP6  Mult.      subdivision = division x1, x2 or x4
+  GP7  Delay      moves the whole track up to 1/4 note later or earlier
+  GP8  Prob.      +/-100 %. Negative: whole pulses (with their repeats) are
+                  left out. Positive: single notes are left out.
+  GP9  Phase      the seed of the probability pattern (0-255); the same
+                  phase gives the same pattern every loop
+
+  The right LCD shows the velocity of the steps (0-9).
+
+
++ Cycle view
+
+  A Gen track can play up to 16 variations ("cycles"), one per loop of the
+  track: cycle 1 on the first loop, cycle 2 on the second, and so on.
+
+  GP2  Cycles     number of cycles, 1-16
+  GP3  Edit       Off, or the slot 1-16 that is edited
+  GP4  Action     what GP buttons 1-16 do with the slots:
+                    Edit   select the slot to edit
+                    Mute   the slot plays nothing
+                    Clear  the slot plays the track's values again
+                    Copy   press the source, then the destination
+
+  While a slot is edited, all views show and change that slot's values
+  ("CyN"). With Edit = Off, changes apply to all cycles relatively (a cycle
+  with Velocity 90 on a track with 100 gets 95 when the track goes to 105;
+  changed note menus stay as they are).
+  Up to 48 changed values are shared by all slots. Manual pulses and the
+  user scale are the same in all cycles.
+
+
++ Random view
+
+  Random lanes change parameters while the track plays. Each of the 14
+  targets has a lane of 16 random values:
+
+    Steps, Pulse, Cycl. (skip/repeat cycles), Div., Vel., Pitch, Scale
+    (these move once per loop of the track)
+    Sus., Rpts., Time, Voic., Range, Acc., Tim.
+    (these move at the lane rate)
+
+  GP2  Lane       the target shown
+  GP3  Amount     -100..100: how much the lane changes the target. The sign
+                  selects the behaviour; e.g. for the note targets + is
+                  poly, - is mono.
+  GP4  Phase      start position in the lane
+  GP5  Slew       smooths the steps between the values
+  GP6  Evolution  chance that a lane value is replaced while playing
+                  (all lanes of the track)
+  GP7  Rate       how fast the rate lanes move (all lanes of the track)
+
+  GP buttons 1-14 select the lane, GP16 makes new lane values. LEDs: lanes
+  in use; the selected one flashes. The right LCD shows the lane (0-9).
+
+
++ Gen CC tracks
+
+  A Gen CC track sends controller values instead of notes; the Gen page
+  shows only the CC view.
+
+  GP2-GP15  the 14 knobs
+  GP16      what the knobs edit: Value (sent at once), CC# (controller
+            number), Rand. (random amount, -100..100; negative inverts),
+            Phase, Slew, Rate (GP2: rate, GP3: evolution of all lanes)
+
+  GP buttons 2-15 mark a knob as preset: its value is sent when the track
+  starts. GP16 (button) sends the presets now. LEDs: preset knobs.
+  With a random amount, a knob moves with its lane; only changed values
+  are sent. The CC data is stored with the track (layer offset 128).
+
+
++ Gen FX tracks
+
+  A Gen FX track takes its notes from the keys held on the track's bus
+  instead of the note menu: rhythm, style, repeats, groove etc. work as
+  usual on the played chord. Set Bus, Hold and Sort in the Track Mode page.
+  The Pitch view shows the held notes. Without notes the track is silent.
+
+
++ Not yet / open
+
+  - Not tested on hardware yet (only in the Linux emulator).
+  - Buttons for Clear, Copy and Temp (temporary edits) of the Gen page are
+    not assigned yet.
+  - No BLM view.
+  - Per-step locks of CC values; FX pass-through without pulses.
