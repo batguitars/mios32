@@ -233,7 +233,9 @@ from a V4+ pattern stays silent there.
   GP2  Lane       the target shown
   GP3  Amount     -100..100: how much the lane changes the target. The sign
                   selects the behaviour; e.g. for the note targets + is
-                  poly, - is mono.
+                  poly, - is mono. The note targets (Vel., Pitch, Sus.,
+                  Range, Acc., Tim.) change the repeats of a pulse as
+                  well.
   GP4  Phase      start position in the lane
   GP5  Slew       smooths the steps between the values
   GP6  Evolution  chance that a lane value is replaced while playing

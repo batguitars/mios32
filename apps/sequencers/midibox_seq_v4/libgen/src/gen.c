@@ -977,9 +977,14 @@ static int step_tick(const gen_track_t *t, gen_state_t *s, uint32_t g, uint32_t 
 /* parameters of a repeat chain: those of its origin step (step locks) */
 typedef const gen_track_t *(*chain_fn_t)(void *ctx, uint8_t step);
 
+typedef gen_lanes_now_t lanes_now_t;
+static void random_notes(const gen_track_t *t, const lanes_now_t *ln, uint32_t pulse,
+                         gen_event_t *ev, int n);
+
+/* ln: random lanes now (NULL: none); the repeats change like the pulses */
 static int repeat_tick(const gen_track_t *t0, gen_state_t *s, uint32_t g, uint32_t tick,
                        gen_event_t *events, int count, int max_events,
-                       chain_fn_t chain_params, void *ctx)
+                       chain_fn_t chain_params, void *ctx, const lanes_now_t *ln)
 {
   int i;
 
@@ -1008,9 +1013,13 @@ static int repeat_tick(const gen_track_t *t0, gen_state_t *s, uint32_t g, uint32
     pulse = (t->flags & GEN_FLAG_TAIL) ? r->pulse : s->pulses++;
 
     interval = next_interval(t, r->interval);
-    if( !r->silent && !(t->probability > 0 && gen_prob_silenced(t, r->pulse, r->done)) )
+    if( !r->silent && !(t->probability > 0 && gen_prob_silenced(t, r->pulse, r->done)) ) {
+      int before = count;
       count = emit(t, pulse, g - s->origin, (int32_t)(g - tick) + t->delay, velocity,
                    gen_repeat_gate(t, interval >> 8), events, count, max_events);
+      if( ln && count > before )
+        random_notes(t, ln, pulse + 1u, &events[before], count - before);
+    }
 
     if( t->repeats != GEN_REPEATS_INF && r->done >= t->repeats ) {
       r->active = 0;
@@ -1247,8 +1256,7 @@ static uint8_t random_division(uint8_t division, int amount, int v, uint32_t sal
   return division;
 }
 
-/* active lanes, with their value now */
-typedef gen_lanes_now_t lanes_now_t;
+/* active lanes, with their value now (lanes_now_t) */
 
 static void lanes_read(gen_random_t *r, gen_state_t *s, const gen_track_t *t, uint32_t g,
                        lanes_now_t *ln)
@@ -1482,9 +1490,11 @@ int gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
       x.rstep = r ? (g - s->origin) / rate_ticks(r) : 0;
       x.lbuf = &w->lock;
       x.rbuf = &w->rnd;
-      count = repeat_tick(cur, s, g, tick, events, count, max_events, chain_params, &x);
+      count = repeat_tick(cur, s, g, tick, events, count, max_events, chain_params, &x,
+                          r ? &w->lanes : NULL);
     } else {
-      count = repeat_tick(cur, s, g, tick, events, count, max_events, NULL, NULL);
+      count = repeat_tick(cur, s, g, tick, events, count, max_events, NULL, NULL,
+                          r ? &w->lanes : NULL);
     }
   }
   return count;
@@ -1786,6 +1796,47 @@ int gen_param_get(const gen_track_t *t, uint8_t id)
   }
 }
 
+/* note for a new slot of the pitch menu: an octave above the highest note,
+ * or below the lowest, else the first free note from middle C up */
+static uint8_t new_pitch(const gen_track_t *t, int n)
+{
+  int i, lo = 127, hi = 0, v;
+  for(i = 0; i < n; ++i) {
+    if( t->pitches[i] < lo ) lo = t->pitches[i];
+    if( t->pitches[i] > hi ) hi = t->pitches[i];
+  }
+  if( hi + 12 <= 127 )
+    v = hi + 12;
+  else if( lo - 12 >= 0 )
+    v = lo - 12;
+  else
+    v = GEN_DEFAULT_NOTE;
+  for(;;) { /* n < GEN_MAX_PITCHES notes: a free note is found */
+    for(i = 0; i < n && t->pitches[i] != v; ++i)
+      ;
+    if( i == n )
+      return (uint8_t)v;
+    v = (v + 1) % 128;
+  }
+}
+
+/* A larger pitch menu gets notes in the new slots: a note left there by an
+ * earlier, smaller count (not 0, not in the menu) comes back, else a new one
+ * (new_pitch()). Empty slots (0) would play C-1. */
+static void set_num_pitches(gen_track_t *t, int value)
+{
+  int n = t->num_pitches > GEN_MAX_PITCHES ? GEN_MAX_PITCHES : t->num_pitches;
+  int i, j;
+  for(i = n; i < value; ++i) {
+    uint8_t v = t->pitches[i];
+    for(j = 0; j < i && t->pitches[j] != v; ++j)
+      ;
+    if( v == 0 || v > 127 || j < i )
+      t->pitches[i] = new_pitch(t, i);
+  }
+  t->num_pitches = (uint8_t)value;
+}
+
 void gen_param_set(gen_track_t *t, uint8_t id, int value)
 {
   int min, max;
@@ -1823,7 +1874,7 @@ void gen_param_set(gen_track_t *t, uint8_t id, int value)
   case GEN_P_DELAY:        t->delay = (int8_t)value; break;
   case GEN_P_PROBABILITY:  t->probability = (int8_t)value; break;
   case GEN_P_PROB_PHASE:   t->prob_phase = (uint8_t)value; break;
-  case GEN_P_NUM_PITCHES:  t->num_pitches = (uint8_t)value; break;
+  case GEN_P_NUM_PITCHES:  set_num_pitches(t, value); break;
   default:
     t->pitches[id - GEN_P_PITCH0] = (uint8_t)value;
     break;

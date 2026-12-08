@@ -236,8 +236,8 @@ typedef struct {
  * Cycle lanes move one step per loop of the track, rate lanes one step per
  * 'rate' division. The amount (-100..100) sets the depth; its sign selects
  * the behaviour (see gen_random_name()/README): for note targets + = each
- * note differently (poly), - = all notes equally (mono). Only bytes, no
- * padding: hosts may store the struct as it is. Playback changes the lane
+ * note differently (poly), - = all notes equally (mono); they change the
+ * repeats of a pulse as well. Only bytes, no padding: hosts may store the struct as it is. Playback changes the lane
  * values (evolution). */
 typedef enum {
   /* cycle lanes */
@@ -451,7 +451,10 @@ int      gen_repeats_active(const gen_state_t *s);
 /* Short name (max. 5 characters), "?" for unknown IDs. */
 const char *gen_param_name(uint8_t id);
 int      gen_param_get(const gen_track_t *t, uint8_t id);
-/* Sets a value, clamped to the parameter's range. */
+/* Sets a value, clamped to the parameter's range. A larger
+ * GEN_P_NUM_PITCHES fills the new slots: with the note left there by an
+ * earlier smaller count, else an octave above the highest note (below the
+ * lowest near the top, else a free note). */
 void     gen_param_set(gen_track_t *t, uint8_t id, int value);
 void     gen_param_range(uint8_t id, int *min, int *max);
 
