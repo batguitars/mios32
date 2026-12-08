@@ -55,3 +55,9 @@ dkms.conf
 **/.idea
 CMakeLists.txt
 cmake-build-debug
+
+# MIOS32 application build output
+project_build/
+
+# MIOS Studio (JUCE) build output
+tools/mios_studio/Builds/*/build/
