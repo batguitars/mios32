@@ -63,6 +63,23 @@ static gen_track_t tick_fx_track;
 
 static gen_cc_state_t cc_state[SEQ_CORE_NUM_TRACKS];
 
+// FX pass-through: keys received by the MIDI IN task, played by the
+// sequencer task (which owns gen_state) on its next tick
+#define THRU_QUEUE_SIZE 16 // power of 2
+#define THRU_HELD       8
+typedef struct {
+  volatile u8 head; // written by the MIDI IN task
+  volatile u8 tail; // written by the sequencer task
+  u8 note[THRU_QUEUE_SIZE];
+  u8 velocity[THRU_QUEUE_SIZE]; // 0: key released
+} thru_queue_t;
+static thru_queue_t thru_queue[SEQ_CORE_NUM_TRACKS];
+// keys held (sequencer task): the key and the note played for it (0xff:
+// none; its note off is sent when the key is released)
+static u8 thru_key[SEQ_CORE_NUM_TRACKS][THRU_HELD];
+static u8 thru_out[SEQ_CORE_NUM_TRACKS][THRU_HELD];
+static u8 thru_held[SEQ_CORE_NUM_TRACKS];
+
 
 /////////////////////////////////////////////////////////////////////////////
 // Initialisation
@@ -76,9 +93,11 @@ s32 SEQ_GEN_Init(u32 mode)
     gen_start_tick[track] = 0;
     gen_last_tick[track] = 0;
   }
+  SEQ_GEN_ThruReset();
 
   return 0; // no error
 }
+
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -351,6 +370,117 @@ s32 SEQ_GEN_FxNotesGet(u8 track, u8 *notes, u8 max)
 
 
 /////////////////////////////////////////////////////////////////////////////
+// FX pass-through
+/////////////////////////////////////////////////////////////////////////////
+
+// a key on a T&A bus (MIDI IN task): queued for the Gen tracks on this bus
+s32 SEQ_GEN_ThruKey(u8 bus, u8 note, u8 velocity)
+{
+  if( !SEQ_BPM_IsRunning() )
+    return 0; // stopped: the notes are played only while running
+  u8 track;
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    seq_cc_trk_t *tcc = &seq_cc_trk[track];
+    if( tcc->playmode != SEQ_CORE_TRKMODE_Gen || tcc->busasg.bus != bus )
+      continue;
+    thru_queue_t *q = &thru_queue[track];
+    u8 head = q->head;
+    u8 next = (head + 1) & (THRU_QUEUE_SIZE - 1);
+    if( next == q->tail )
+      continue; // full
+    q->note[head] = note & 0x7f;
+    q->velocity[head] = velocity & 0x7f;
+    q->head = next;
+  }
+  return 0;
+}
+
+// forgets the keys (on stop: their note offs are played by the flush of the
+// MIDI out queue)
+s32 SEQ_GEN_ThruReset(void)
+{
+  u8 track;
+  MIOS32_IRQ_Disable();
+  for(track=0; track<SEQ_CORE_NUM_TRACKS; ++track) {
+    thru_queue[track].tail = thru_queue[track].head;
+    thru_held[track] = 0;
+  }
+  MIOS32_IRQ_Enable();
+  return 0;
+}
+
+// plays the queued keys of a track (sequencer task); gt: NULL = not read yet
+static void ThruKeys(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u8 muted,
+		     gen_track_t *gt)
+{
+  thru_queue_t *q = &thru_queue[track];
+  if( q->tail == q->head )
+    return;
+
+  if( !gt ) {
+    gt = &tick_track;
+    SEQ_GEN_TrackGet(track, gt);
+  }
+  u8 thru = gen_fx_thru(gt);
+
+  seq_robotize_flags_t robotize_flags;
+  robotize_flags.ALL = 0;
+
+  while( q->tail != q->head ) {
+    u8 tail = q->tail;
+    u8 key = q->note[tail];
+    u8 velocity = q->velocity[tail];
+    q->tail = (tail + 1) & (THRU_QUEUE_SIZE - 1);
+
+    u8 *keys = thru_key[track];
+    u8 *outs = thru_out[track];
+    int i;
+    if( velocity ) {
+      if( !thru || thru_held[track] >= THRU_HELD )
+	continue;
+      u8 out_velocity = 0;
+      int note = gen_fx_thru_key(gt, CyclesPtr(track), RandomPtr(track), LocksPtr(track),
+				 &gen_state[track], gen_last_tick[track], key, velocity,
+				 thru_held[track] == 0, &out_velocity, &tick_work);
+      u8 out = 0xff;
+      if( note >= 0 && !muted ) {
+	mios32_midi_package_t p;
+	p.ALL      = 0;
+	p.type     = NoteOn;
+	p.cable    = track;
+	p.event    = NoteOn;
+	p.chn      = tcc->midi_chn;
+	p.note     = (u8)note;
+	p.velocity = out_velocity;
+	// the note off waits in the queue until the key is released
+	SEQ_CORE_ScheduleEvent(track, t, tcc, p, SEQ_MIDI_OUT_OnEvent, bpm_tick, 0, 0, robotize_flags);
+	out = (u8)note;
+      }
+      keys[thru_held[track]] = key;
+      outs[thru_held[track]] = out;
+      ++thru_held[track];
+    } else {
+      for(i=0; i<thru_held[track] && keys[i] != key; ++i)
+	;
+      if( i >= thru_held[track] )
+	continue; // pressed before the start, or not passed through
+      u8 out = outs[i];
+      for(; i<thru_held[track]-1; ++i) {
+	keys[i] = keys[i+1];
+	outs[i] = outs[i+1];
+      }
+      --thru_held[track];
+      if( out != 0xff ) {
+	// play the waiting note off of this note now
+	u32 filter[4] = { 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff };
+	filter[out >> 5] &= ~(1u << (out & 0x1f));
+	SEQ_MIDI_OUT_ReSchedule(track, SEQ_MIDI_OUT_OffEvent, bpm_tick, filter);
+      }
+    }
+  }
+}
+
+/////////////////////////////////////////////////////////////////////////////
 // Playback position
 /////////////////////////////////////////////////////////////////////////////
 s32 SEQ_GEN_PlayedStepGet(u8 track)
@@ -438,8 +568,10 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
   }
 
   u32 rel_tick = bpm_tick - gen_start_tick[track];
-  if( rel_tick % TICKS_PER_GEN_TICK )
+  if( rel_tick % TICKS_PER_GEN_TICK ) {
+    ThruKeys(track, t, tcc, bpm_tick, muted, NULL); // FX pass-through: keys at once
     return 0;
+  }
 
   gen_track_t *gt = &tick_track;
   SEQ_GEN_TrackGet(track, gt);
@@ -473,14 +605,16 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
     return num;
   }
 
+  u8 silent = muted;
   if( gt->kind == GEN_KIND_FX ) {
-    // FX track: the notes held on the bus are the pitch menu
+    // FX track: the notes held on the bus are the pitch menu; with Pulses
+    // 0 the keys are passed through (their repeats come from gen_tick)
     u8 notes[GEN_MAX_PITCHES];
     int n = SEQ_GEN_FxNotesGet(track, notes, GEN_MAX_PITCHES);
     if( gen_fx_menu(gt, notes, n, &tick_fx_track) > 0 )
       *gt = tick_fx_track;
-    else
-      muted = 1; // nothing held: keep the position, play nothing
+    else if( !gen_fx_thru(gt) )
+      silent = 1; // nothing held: keep the position, play nothing
   }
 
   gen_event_t *events = tick_events;
@@ -489,12 +623,17 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
   int num_events = gen_tick_work(gt, CyclesPtr(track), RandomPtr(track), LocksPtr(track), s,
 				 gen_last_tick[track], events, SEQ_GEN_MAX_EVENTS, &tick_work);
 
+  // FX pass-through: keys received since the last tick (after the
+  // generator, so their repeats count from this tick)
+  if( gt->kind == GEN_KIND_FX )
+    ThruKeys(track, t, tcc, bpm_tick, muted, gt);
+
   if( s->pos != prev_pos ) {
     t->step = (u8)s->pos; // for the UI (step LEDs, track position)
     seq_core_step_update_req = 1;
   }
 
-  if( muted || num_events <= 0 )
+  if( silent || num_events <= 0 )
     return 0;
 
   seq_robotize_flags_t robotize_flags;

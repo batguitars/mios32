@@ -335,11 +335,28 @@ from a V4+ pattern stays silent there.
   usual on the played chord. Set Bus, Hold and Sort in the Track Mode page.
   The Pitch view shows the held notes. Without notes the track is silent.
 
+  Pass-through: with Pulses 0 (and no pulses added with the GP buttons)
+  the track plays each key itself instead of a chord in a rhythm:
+  - The key's note starts at once (within one sequencer tick) and ends
+    when the key is released.
+  - Each key starts its own repeats (Repeat view: Repeats, Time, Ramp,
+    Pace), like the repeats of a pulse. Delay moves the repeats later
+    (never earlier).
+  - Overlap Choke: a new chord (a key pressed with no other key held)
+    stops the running repeats; keys added to a held chord keep the others.
+    Tail: all go on. Up to 4 keys have repeats at a time; a 5th replaces
+    the oldest. Repeats Inf: until the next chord.
+  - Scale, root and transpose move the keys (Scale Chromatic and Transpose
+    0 leave them unchanged). Accent changes the played velocity; Ramp and
+    Probability, cycle mutes, step locks and the random lanes work as
+    usual (the playhead keeps running over the steps).
+  - Not used: Style, Voicing, Phrase, Harmony, Hold, Sort.
+  - Only while the sequencer runs. Stop ends all notes.
+
 
 + Not yet / open
 
   - Not tested on hardware yet (only in the Linux emulator). CPU load: an
     estimate from the libgen benchmark gives a few percent for busy tracks;
     the MIDI port is the limit first.
-  - FX pass-through without pulses.
   - Random channel lane (a T-1 target, not in libgen yet).

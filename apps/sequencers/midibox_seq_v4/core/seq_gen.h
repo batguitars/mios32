@@ -82,6 +82,10 @@ extern s32 SEQ_GEN_CcSendPresets(u8 track);
 
 // FX tracks: notes held on the track's bus (0: none)
 extern s32 SEQ_GEN_FxNotesGet(u8 track, u8 *notes, u8 max);
+// FX pass-through (Pulses 0): a key on a T&A bus (velocity 0: released);
+// reset forgets the held keys (on stop)
+extern s32 SEQ_GEN_ThruKey(u8 bus, u8 note, u8 velocity);
+extern s32 SEQ_GEN_ThruReset(void);
 
 // per-step locks and retrigger steps (empty if there are none)
 extern s32 SEQ_GEN_LocksGet(u8 track, gen_locks_t *l);

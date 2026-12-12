@@ -35,6 +35,9 @@
 #include "seq_live.h"
 #include "seq_hwcfg.h"
 #include "seq_file_b.h"
+#ifdef MBSEQV4P
+#include "seq_gen.h" // Gen tracks: V4+ only
+#endif
 
 
 /////////////////////////////////////////////////////////////////////////////
@@ -762,6 +765,11 @@ static s32 SEQ_MIDI_IN_Receive_Note(u8 bus, u8 note, u8 velocity)
   if( velocity ) {
     SEQ_CORE_StepTriggerReq(bus);
   }
+
+#ifdef MBSEQV4P
+  // Gen FX tracks with Pulses 0 pass the keys through
+  SEQ_GEN_ThruKey(bus, note, velocity);
+#endif
 
 
   ///////////////////////////////////////////////////////////////////////////

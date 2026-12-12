@@ -1811,6 +1811,78 @@ static int selftest_gen(void)
     printf("%s: Gen FX track: %d notes from the held chord, %d others, %d after release, LCD \"%s\"\n",
            fx_ok ? "ok  " : "FAIL", fx_ons, fx_other, after_release, line);
     failed |= !fx_ok;
+
+    // FX pass-through: Pulses 0, 3 repeats at 1/32 (48 core ticks). A key
+    // plays at once, its repeats follow, its note off comes with the
+    // release; stopped: nothing
+    {
+      gen_track_t gp;
+      SEQ_GEN_TrackGet(track, &gp);
+      gp.pulses = 0;
+      gp.repeats = 3;
+      SEQ_GEN_TrackSet(track, &gp);
+      u8 bus = SEQ_CC_Get(track, SEQ_CC_BUSASG);
+      EMU_MIDI_TxCaptureStart(USB0);
+      EMU_MIDI_TerminalInput("play");
+      run_ms(300);
+      mp.note = 67;
+      mp.velocity = 90;
+      u32 key_tick = SEQ_BPM_TickGet();
+      SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(600);
+      u32 release_tick = SEQ_BPM_TickGet();
+      mp.velocity = 0;
+      SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(200);
+      EMU_MIDI_TerminalInput("stop");
+      run_ms(200);
+      n = EMU_MIDI_TxCaptureGet(notes, 256);
+      int ons = 0, others = 0, timing_bad = 0, vel_bad = 0;
+      u32 first = 0;
+      long dry_off = -1;
+      for(int i=0; i<n; ++i) {
+        if( notes[i].is_cc )
+          continue;
+        if( notes[i].note != 67 ) {
+          others += notes[i].velocity > 0;
+          continue;
+        }
+        if( !notes[i].velocity )
+          continue;
+        if( ons == 0 ) {
+          first = notes[i].tick;
+          // the first note off of the dry note: at the release
+          for(int j=i+1; j<n; ++j)
+            if( notes[j].note == 67 && !notes[j].velocity && notes[j].tick + 8 >= release_tick ) {
+              dry_off = (long)notes[j].tick;
+              break;
+            }
+          if( (long)first - (long)key_tick > 8 )
+            ++timing_bad; // later than 2 core ticks after the key
+        } else {
+          long dt = (long)(notes[i].tick - first) - 48L * ons;
+          if( dt < -4 || dt > 4 )
+            ++timing_bad;
+        }
+        if( notes[i].velocity != 90 )
+          ++vel_bad;
+        ++ons;
+      }
+      int off_ok = dry_off >= 0 && dry_off <= (long)release_tick + 8;
+      // stopped: a key plays nothing
+      EMU_MIDI_TxCaptureStart(USB0);
+      mp.velocity = 90;
+      SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(100);
+      mp.velocity = 0;
+      SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(100);
+      int stopped_notes = EMU_MIDI_TxCaptureGet(notes, 256);
+      int ok = ons == 4 && !others && !timing_bad && !vel_bad && off_ok && stopped_notes == 0;
+      printf("%s: Gen FX pass-through: %d notes of the key (1 + 3 repeats), %d others, timing errors %d, velocity errors %d, note off at the release %d, stopped %d notes\n",
+             ok ? "ok  " : "FAIL", ons, others, timing_bad, vel_bad, off_ok, stopped_notes);
+      failed |= !ok;
+    }
     SEQ_CC_Set(track, SEQ_CC_MODE_FLAGS, prev_flags);
     for(int i=0; i<7; ++i)
       click_button(seq_hwcfg_button.select); // back to the rhythm view

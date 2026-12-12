@@ -311,7 +311,11 @@ typedef struct {
   uint8_t  velocity;   /* velocity of the origin pulse (with accent) */
   uint8_t  silent;     /* the origin pulse was silenced (probability < 0) */
   uint8_t  step;       /* step of the origin pulse (its locks apply) */
+  uint8_t  note;       /* FX pass-through: the note repeated; GEN_REPEAT_MENU:
+                        * the notes of the pulse (pitch menu) */
 } gen_repeat_t;
+
+#define GEN_REPEAT_MENU      0xff
 
 /* Playback state of one track. Not persistent. */
 typedef struct {
@@ -663,6 +667,7 @@ void     gen_fx_note(gen_fx_t *fx, uint8_t note, int on, int hold);
 int      gen_fx_menu(const gen_track_t *t, const uint8_t *notes, int count,
                      gen_track_t *out);
 
+
 /* ---- random lanes ---- */
 
 /* Short name (max. 5 characters). */
@@ -731,6 +736,34 @@ int      gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t
 /* Generator tick relative to the last retrigger (phrase, groove and rate
  * lane positions). */
 uint32_t gen_rel_tick(const gen_state_t *s, uint32_t tick);
+
+/* ---- FX pass-through ----
+ * An FX track with Pulses 0 (and no pulses added by hand) passes the keys
+ * it receives through instead of playing a held chord in a rhythm. Each
+ * key plays at once (the host sends its note on now and its note off when
+ * the key is released) and starts a repeat chain (Repeats, Time, Ramp,
+ * Pace), played by gen_tick*() like the repeats of a pulse; Delay moves
+ * the repeats later (never earlier). Overlap Choke: a new chord (a key
+ * pressed with no other key held) stops the running repeats; Tail: they go
+ * on. Up to GEN_MAX_TAILS keys have repeats at a time (a new one replaces
+ * the oldest). Scale, root and transpose, accent, probability, cycle mutes,
+ * step locks and the random lanes apply; style, voicing, phrase and
+ * harmony don't (they need a chord on a grid). */
+
+/* 1 if the track passes its keys through. */
+int      gen_fx_thru(const gen_track_t *t);
+
+/* A key was pressed (velocity 1..127) on a pass-through track. tick: the
+ * GEN_PPQN tick given to gen_tick*() last. new_chord: no other key is
+ * held. Returns the note to play now (0..127) with its velocity in
+ * *out_velocity, or -1 if the key plays nothing now (probability, a muted
+ * cycle, out of range); its repeats may play anyway. c, r and l may be
+ * NULL; w is scratch memory (not used by a gen_tick_work() running at the
+ * same time). Changes s: call it from the task that runs gen_tick*(). */
+int      gen_fx_thru_key(const gen_track_t *t, const gen_cycles_t *c,
+                         const gen_random_t *r, const gen_locks_t *l, gen_state_t *s,
+                         uint32_t tick, uint8_t note, uint8_t velocity, int new_chord,
+                         uint8_t *out_velocity, gen_work_t *w);
 
 /* ---- storage ---- */
 #define GEN_PACK_VERSION    8

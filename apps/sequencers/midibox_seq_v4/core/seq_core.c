@@ -599,6 +599,11 @@ s32 SEQ_CORE_PlayOffEvents(void)
   // play "off events"
   SEQ_MIDI_OUT_FlushQueue();
 
+#ifdef MBSEQV4P
+  // Gen FX pass-through: the keys' note offs were just played
+  SEQ_GEN_ThruReset();
+#endif
+
   // clear sustain/stretch flags
   u8 track;
   seq_core_trk_t *t = &seq_core_trk[0];
