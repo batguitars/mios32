@@ -266,7 +266,7 @@ typedef enum {
   GEN_R_DIVISION,   /* - chance straight <-> triplet, + chance x2 or /2 */
   GEN_R_VELOCITY,   /* lower velocity of the notes */
   GEN_R_PITCH,      /* transpose the notes +/-7 scale steps */
-  GEN_R_SCALE,      /* - chance relative major/minor, + root a fifth up/down */
+  GEN_R_SCALE,      /* - chance parallel major/minor (same root), + root a fifth up/down */
   /* rate lanes */
   GEN_R_SUSTAIN,    /* shorter notes */
   GEN_R_REPEATS,    /* - fewer, + more repeats */
@@ -285,6 +285,13 @@ typedef enum {
 #define GEN_R_COUNT_V1       14   /* lanes of version 1 blocks */
 
 #define GEN_LANE_STEPS       16
+/* most events one generator tick makes: a pulse and the repeats of the
+ * other chains, GEN_MAX_PITCHES notes each. gen_tick*() stop before a
+ * lookahead tick (ahead of the current tick) whose events may not fit into
+ * max_events; it follows with the next call. Give at least this many, else
+ * events of a busy tick are lost. */
+#define GEN_TICK_MAX_EVENTS  (GEN_MAX_PITCHES * GEN_MAX_TAILS)
+
 #define GEN_RANDOM_VERSION   2   /* 2: + GEN_R_CHANNEL */
 #define GEN_RANDOM_SIZE_V1   (6 + GEN_R_COUNT_V1 * (4 + GEN_LANE_STEPS))
 #define GEN_RANDOM_AMOUNT_MAX 100

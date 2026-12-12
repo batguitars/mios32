@@ -1947,6 +1947,48 @@ static int selftest_gen(void)
       printf("%s: Gen FX pass-through: %d notes of the key (1 + 3 repeats), %d others, timing errors %d, velocity errors %d, note off at the release %d, stopped %d notes\n",
              ok ? "ok  " : "FAIL", ons, others, timing_bad, vel_bad, off_ok, stopped_notes);
       failed |= !ok;
+
+      // two keys held, the first released first: only its note ends, the
+      // second one ends with its own release (no repeats here)
+      gen_track_t g2;
+      SEQ_GEN_TrackGet(track, &g2);
+      g2.repeats = 0;
+      SEQ_GEN_TrackSet(track, &g2);
+      EMU_MIDI_TxCaptureStart(USB0);
+      EMU_MIDI_TerminalInput("play");
+      run_ms(300);
+      mp.velocity = 90;
+      mp.note = 60; SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(50);
+      mp.note = 64; SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(200);
+      u32 rel1 = SEQ_BPM_TickGet();
+      mp.velocity = 0;
+      mp.note = 60; SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(200);
+      u32 rel2 = SEQ_BPM_TickGet();
+      mp.note = 64; SEQ_MIDI_IN_BusReceive(bus, mp, 0);
+      run_ms(100);
+      EMU_MIDI_TerminalInput("stop");
+      run_ms(200);
+      n = EMU_MIDI_TxCaptureGet(notes, 256);
+      long on60 = -1, on64 = -1, off60 = -1, off64 = -1;
+      int extra = 0;
+      for(int i=0; i<n; ++i) {
+        if( notes[i].is_cc )
+          continue;
+        long *on = notes[i].note == 60 ? &on60 : (notes[i].note == 64 ? &on64 : NULL);
+        long *off = notes[i].note == 60 ? &off60 : (notes[i].note == 64 ? &off64 : NULL);
+        if( !on ) { extra += notes[i].velocity > 0; continue; }
+        if( notes[i].velocity ) { if( *on >= 0 ) ++extra; else *on = (long)notes[i].tick; }
+        else if( *off < 0 ) *off = (long)notes[i].tick;
+      }
+      int two_ok = on60 >= 0 && on64 > on60 && !extra &&
+        off60 >= (long)rel1 && off60 <= (long)rel1 + 8 &&
+        off64 >= (long)rel2 && off64 <= (long)rel2 + 8;
+      printf("%s: Gen FX pass-through, two keys: first released first -> its note off at %ld (release %u), the second at %ld (release %u), extra notes %d\n",
+             two_ok ? "ok  " : "FAIL", off60, (unsigned)rel1, off64, (unsigned)rel2, extra);
+      failed |= !two_ok;
     }
     SEQ_CC_Set(track, SEQ_CC_MODE_FLAGS, prev_flags);
     for(int i=0; i<7; ++i)

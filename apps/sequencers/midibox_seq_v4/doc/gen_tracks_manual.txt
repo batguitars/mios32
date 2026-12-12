@@ -370,3 +370,7 @@ from a V4+ pattern stays silent there.
   - Not tested on hardware yet (only in the Linux emulator). CPU load: an
     estimate from the libgen benchmark gives a few percent for busy tracks;
     the MIDI port is the limit first.
+  - The MIDI out queue of the SEQ holds 256 events for all tracks. Every
+    sounding note keeps one until its note off: one track with 8-note
+    chords on 16 pulses and Sustain 100 (notes a bar long) needs ~150, so
+    two such tracks drop notes. Shorter Sustain or smaller chords free it.

@@ -140,6 +140,10 @@ s32 SEQ_GEN_TrackSet(u8 track, const gen_track_t *gt)
 }
 
 
+// a generator tick must fit into the event buffer (libgen defers lookahead
+// ticks that may not fit)
+typedef char seq_gen_events_check[(SEQ_GEN_MAX_EVENTS >= GEN_TICK_MAX_EVENTS) ? 1 : -1];
+
 // the libgen block must end before the cycles, the cycles before the lanes
 typedef char seq_gen_storage_check[(2 + GEN_PACKED_SIZE <= SEQ_GEN_CYCLES_OFFSET &&
 				    SEQ_GEN_CYCLES_OFFSET + 2 + sizeof(gen_cycles_t) <= SEQ_GEN_RANDOM_OFFSET &&
@@ -399,6 +403,7 @@ s32 SEQ_GEN_ThruKey(u8 bus, u8 note, u8 velocity)
       continue; // full
     q->note[head] = note & 0x7f;
     q->velocity[head] = velocity & 0x7f;
+    __asm__ volatile("" ::: "memory"); // the entry is written before head moves on
     q->head = next;
   }
   return 0;
@@ -439,6 +444,7 @@ static void ThruKeys(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tic
     u8 tail = q->tail;
     u8 key = q->note[tail];
     u8 velocity = q->velocity[tail];
+    __asm__ volatile("" ::: "memory"); // the entry is read before tail frees it
     q->tail = (tail + 1) & (THRU_QUEUE_SIZE - 1);
 
     u8 *keys = thru_key[track];

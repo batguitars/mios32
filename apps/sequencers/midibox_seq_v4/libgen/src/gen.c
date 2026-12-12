@@ -1431,12 +1431,12 @@ static void random_track(const gen_track_t *t, const lanes_now_t *ln, uint32_t l
   if( (a = ln->amount[GEN_R_SCALE]) != 0 ) {
     v = ln->value[GEN_R_SCALE];
     if( chance_hit(v, lane_chance(v, a), loops * 2u + 2u) ) {
+      /* parallel key (same root): the relative key would have the same
+       * notes, so nothing would change */
       if( a < 0 && t->scale == GEN_SCALE_MAJOR ) {
-        out->scale = GEN_SCALE_MINOR;  /* relative minor */
-        out->root = (uint8_t)((t->root + 9) % 12);
+        out->scale = GEN_SCALE_MINOR;
       } else if( a < 0 && t->scale == GEN_SCALE_MINOR ) {
-        out->scale = GEN_SCALE_MAJOR;  /* relative major */
-        out->root = (uint8_t)((t->root + 3) % 12);
+        out->scale = GEN_SCALE_MAJOR;
       } else {
         out->root = (uint8_t)((t->root + ((v & 1) ? 7 : 5)) % 12); /* fifth up/down */
       }
@@ -1596,8 +1596,16 @@ int gen_tick_work(const gen_track_t *t, const gen_cycles_t *c, gen_random_t *r,
 
   /* the lookahead may have shrunk: then the grid is ahead and waits */
   while( (int32_t)(target - s->grid) >= 0 ) {
-    uint32_t g = s->grid++;
+    uint32_t g;
     const gen_track_t *cur;
+    /* a grid tick makes up to GEN_TICK_MAX_EVENTS events: a tick ahead of
+     * now (lookahead, e.g. all of it at the start) whose events may not fit
+     * waits for the next call instead of dropping notes. Ticks due now or
+     * missed are played at once. */
+    if( count > 0 && max_events - count < GEN_TICK_MAX_EVENTS &&
+        (int32_t)(s->grid - tick) > 0 )
+      break;
+    g = s->grid++;
     /* length: the next step tick starts the track again (a new loop) */
     if( len && (int32_t)(g - s->len_start) >= (int32_t)len ) {
       s->len_start = g;
