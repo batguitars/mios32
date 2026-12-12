@@ -79,7 +79,7 @@
  * Random: GP encoders 2-8 edit the lane (target), its amount (-100..100,
  *   the sign selects the behaviour, e.g. mono/poly), phase and slew, the
  *   evolution and rate of all lanes of the track, and the lock of the lane
- *   (its values stay: no evolution, no new values). GP buttons 1-14 select
+ *   (its values stay: no evolution, no new values). GP buttons 1-15 select
  *   the lane, GP16 makes new lane values. LEDs: lanes in use, the selected
  *   one flashes. The right LCD shows the lane values (0-9).
  *

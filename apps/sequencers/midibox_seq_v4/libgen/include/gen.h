@@ -275,11 +275,18 @@ typedef enum {
   GEN_R_RANGE,      /* move the notes +/-7 scale steps */
   GEN_R_ACCENT,     /* velocity +/-64 */
   GEN_R_TIMING,     /* later notes, up to 1/32 */
+  GEN_R_CHANNEL,    /* MIDI channel offset: the notes go to the track's
+                     * channel or the next ones (|amount| sets how many,
+                     * 100 = 16); + each note, - all notes of a pulse; no
+                     * slew. Repeats keep the channel of their pulse. */
   GEN_R_COUNT
 } gen_rtarget_t;
 
+#define GEN_R_COUNT_V1       14   /* lanes of version 1 blocks */
+
 #define GEN_LANE_STEPS       16
-#define GEN_RANDOM_VERSION   1
+#define GEN_RANDOM_VERSION   2   /* 2: + GEN_R_CHANNEL */
+#define GEN_RANDOM_SIZE_V1   (6 + GEN_R_COUNT_V1 * (4 + GEN_LANE_STEPS))
 #define GEN_RANDOM_AMOUNT_MAX 100
 
 #define GEN_LANE_LOCK        0x80 /* in gen_lane_t.target: the values don't change */
@@ -313,6 +320,7 @@ typedef struct {
   uint8_t  step;       /* step of the origin pulse (its locks apply) */
   uint8_t  note;       /* FX pass-through: the note repeated; GEN_REPEAT_MENU:
                         * the notes of the pulse (pitch menu) */
+  uint8_t  chan_v;     /* channel lane value at the origin (repeats keep it) */
 } gen_repeat_t;
 
 #define GEN_REPEAT_MENU      0xff
@@ -339,6 +347,9 @@ typedef struct {
   uint8_t  velocity;
   uint16_t length;     /* gate length in GEN_PPQN ticks, >= 1 */
   uint16_t offset;     /* delay from the current tick in GEN_PPQN ticks */
+  uint8_t  channel;    /* channel offset 0..15 (random channel lane): the
+                        * host adds it to the track's channel, modulo 16 */
+  uint8_t  reserved;
 } gen_event_t;
 
 /* ---- parameters ---- */
@@ -676,7 +687,13 @@ const char *gen_random_name(uint8_t target);
 int      gen_random_is_cycle(uint8_t target);
 
 void     gen_random_init(gen_random_t *r);
+/* Clamps the values. A version 1 block (GEN_RANDOM_SIZE_V1 bytes, 14
+ * lanes) is upgraded: the lanes added later start off (the memory behind
+ * the old block must belong to the struct). Unknown versions: init. */
 void     gen_random_sanitize(gen_random_t *r);
+/* Only the version upgrade of gen_random_sanitize() (for hosts that play
+ * from the stored block). Returns 1 if the block was upgraded. */
+int      gen_random_upgrade(gen_random_t *r);
 /* New values for all lanes from a seed (locked lanes keep theirs). */
 void     gen_random_reseed(gen_random_t *r, uint16_t seed);
 /* Amount of a target; 0 switches the lane off. */
@@ -756,14 +773,15 @@ int      gen_fx_thru(const gen_track_t *t);
 /* A key was pressed (velocity 1..127) on a pass-through track. tick: the
  * GEN_PPQN tick given to gen_tick*() last. new_chord: no other key is
  * held. Returns the note to play now (0..127) with its velocity in
- * *out_velocity, or -1 if the key plays nothing now (probability, a muted
+ * *out_velocity and its channel offset (random channel lane) in
+ * *out_channel (both may be NULL), or -1 if the key plays nothing now (probability, a muted
  * cycle, out of range); its repeats may play anyway. c, r and l may be
  * NULL; w is scratch memory (not used by a gen_tick_work() running at the
  * same time). Changes s: call it from the task that runs gen_tick*(). */
 int      gen_fx_thru_key(const gen_track_t *t, const gen_cycles_t *c,
                          const gen_random_t *r, const gen_locks_t *l, gen_state_t *s,
                          uint32_t tick, uint8_t note, uint8_t velocity, int new_chord,
-                         uint8_t *out_velocity, gen_work_t *w);
+                         uint8_t *out_velocity, uint8_t *out_channel, gen_work_t *w);
 
 /* ---- storage ---- */
 #define GEN_PACK_VERSION    8

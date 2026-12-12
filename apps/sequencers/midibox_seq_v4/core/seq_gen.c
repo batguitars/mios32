@@ -199,7 +199,16 @@ static gen_random_t *RandomPtr(u8 track)
   u8 *mem = (u8 *)&seq_par_layer_value[track][SEQ_GEN_RANDOM_OFFSET];
   if( mem[0] != SEQ_GEN_STORAGE_MAGIC0 || mem[1] != SEQ_GEN_RANDOM_MAGIC1 )
     return NULL;
-  return (gen_random_t *)&mem[2]; // only bytes: no alignment needed
+  gen_random_t *r = (gen_random_t *)&mem[2]; // only bytes: no alignment needed
+  // lanes saved by an older version (14 lanes): the new ones start off. The
+  // bytes behind the old block belong to the Gen storage (see the check of
+  // the offsets), so the upgrade is done in place, once.
+  if( r->version != GEN_RANDOM_VERSION ) {
+    MIOS32_IRQ_Disable();
+    gen_random_upgrade(r);
+    MIOS32_IRQ_Enable();
+  }
+  return r;
 }
 
 s32 SEQ_GEN_RandomGet(u8 track, gen_random_t *r)
@@ -438,10 +447,10 @@ static void ThruKeys(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tic
     if( velocity ) {
       if( !thru || thru_held[track] >= THRU_HELD )
 	continue;
-      u8 out_velocity = 0;
+      u8 out_velocity = 0, out_channel = 0;
       int note = gen_fx_thru_key(gt, CyclesPtr(track), RandomPtr(track), LocksPtr(track),
 				 &gen_state[track], gen_last_tick[track], key, velocity,
-				 thru_held[track] == 0, &out_velocity, &tick_work);
+				 thru_held[track] == 0, &out_velocity, &out_channel, &tick_work);
       u8 out = 0xff;
       if( note >= 0 && !muted ) {
 	mios32_midi_package_t p;
@@ -449,7 +458,7 @@ static void ThruKeys(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tic
 	p.type     = NoteOn;
 	p.cable    = track;
 	p.event    = NoteOn;
-	p.chn      = tcc->midi_chn;
+	p.chn      = (tcc->midi_chn + out_channel) & 0x0f; // random channel lane
 	p.note     = (u8)note;
 	p.velocity = out_velocity;
 	// the note off waits in the queue until the key is released
@@ -648,7 +657,7 @@ s32 SEQ_GEN_Tick(u8 track, seq_core_trk_t *t, seq_cc_trk_t *tcc, u32 bpm_tick, u
     p.type     = NoteOn;
     p.cable    = track;
     p.event    = NoteOn;
-    p.chn      = tcc->midi_chn;
+    p.chn      = (tcc->midi_chn + e->channel) & 0x0f; // random channel lane
     p.note     = e->note & 0x7f;
     p.velocity = e->velocity & 0x7f;
     if( !p.velocity )

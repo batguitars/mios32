@@ -245,12 +245,12 @@ from a V4+ pattern stays silent there.
 
 + Random view
 
-  Random lanes change parameters while the track plays. Each of the 14
+  Random lanes change parameters while the track plays. Each of the 15
   targets has a lane of 16 random values:
 
     Steps, Pulse, Cycl. (skip/repeat cycles), Div., Vel., Pitch, Scale
     (these move once per loop of the track)
-    Sus., Rpts., Time, Voic., Range, Acc., Tim.
+    Sus., Rpts., Time, Voic., Range, Acc., Tim., Chan.
     (these move at the lane rate)
 
   GP2  Lane       the target shown
@@ -267,9 +267,20 @@ from a V4+ pattern stays silent there.
   GP8  Lock       On: the lane keeps its values (no evolution, and GP16
                   doesn't change them)
 
-  GP buttons 1-14 select the lane, GP16 makes new lane values (not for
+  GP buttons 1-15 select the lane, GP16 makes new lane values (not for
   locked lanes). LEDs: lanes in use; the selected one flashes. The right
   LCD shows the lane (0-9).
+
+  Chan. (GP button 15) spreads the notes over MIDI channels: the track's
+  channel and the next ones, |Amount| sets how many (25 = 4 channels,
+  100 = all 16; after channel 16 it wraps to 1). + gives each note of a
+  chord its own channel, - sends all notes of a pulse to one channel.
+  Repeats stay on the channel of their pulse, keys of an FX pass-through
+  track use the lane too, a note off always goes to its note's channel.
+  Slew has no effect on this lane. Use it to play several synths (or
+  several parts of a multitimbral synth) from one track.
+
+  Patterns saved before the channel lane load with the lane off.
 
 
 + BLM
@@ -359,4 +370,3 @@ from a V4+ pattern stays silent there.
   - Not tested on hardware yet (only in the Linux emulator). CPU load: an
     estimate from the libgen benchmark gives a few percent for busy tracks;
     the MIDI port is the limit first.
-  - Random channel lane (a T-1 target, not in libgen yet).

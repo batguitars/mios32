@@ -1162,6 +1162,71 @@ static int selftest_gen(void)
       printf("%s: random lane lock (GP8): pitch lane kept by GP16 new values, unlocked again, LCD \"%s\"\n",
              lock_ok ? "ok  " : "FAIL", line0);
       failed |= !lock_ok;
+
+      // GP15: the channel lane; amount +100 spreads the notes over the
+      // channels after the track's (16 at most), off again: one channel
+      click_button(seq_hwcfg_button.gp[14]);
+      run_ms(50);
+      EMU_LCD_LineGet(0, 1, line0);
+      EMU_INPUT_EncoderAdd(3, 100);
+      run_ms(50);
+      SEQ_GEN_RandomGet(track, &r);
+      int chan_amount = gen_random_amount(&r, GEN_R_CHANNEL);
+      u8 base = SEQ_CC_Get(track, SEQ_CC_MIDI_CHANNEL) & 0x0f;
+      EMU_MIDI_TxCaptureStart(USB0);
+      EMU_MIDI_TerminalInput("play");
+      run_ms(3000);
+      EMU_MIDI_TerminalInput("stop");
+      run_ms(200);
+      n = EMU_MIDI_TxCaptureGet(notes, 256);
+      int used[16] = {0}, distinct = 0, ons = 0, offs_ok = 1;
+      for(int i=0; i<n; ++i) {
+        if( notes[i].is_cc )
+          continue;
+        if( notes[i].velocity ) {
+          ++ons;
+          used[notes[i].chn & 0x0f] = 1;
+          // its note off on the same channel
+          int found = 0;
+          for(int j=i+1; j<n && !found; ++j)
+            found = !notes[j].is_cc && !notes[j].velocity && notes[j].note == notes[i].note &&
+              notes[j].chn == notes[i].chn;
+          offs_ok &= found;
+        }
+      }
+      for(int c=0; c<16; ++c)
+        distinct += used[c];
+      EMU_INPUT_EncoderAdd(3, -100);
+      run_ms(50);
+      SEQ_GEN_RandomGet(track, &r);
+      int chan_ok = strncmp(line0, "G1T1 Chan. ", 11) == 0 && chan_amount == 100 && ons > 8 &&
+        distinct >= 4 && offs_ok && gen_random_amount(&r, GEN_R_CHANNEL) == 0;
+      printf("%s: random channel lane (GP15): amount %d, %d notes on %d channels (base %d), note offs on the same channel %d, LCD \"%s\"\n",
+             chan_ok ? "ok  " : "FAIL", chan_amount, ons, distinct, base + 1, offs_ok, line0);
+      failed |= !chan_ok;
+      click_button(seq_hwcfg_button.gp[5]); // pitch lane again
+
+      // a pattern from before the channel lane (version 1, 14 lanes; junk
+      // behind the old block): the new lane is upgraded in place and off
+      {
+        gen_random_t saved, v1;
+        SEQ_GEN_RandomGet(track, &saved);
+        v1 = saved;
+        v1.version = 1;
+        memset(&v1.lane[GEN_R_CHANNEL], 0x5a, sizeof(gen_lane_t));
+        SEQ_GEN_RandomSet(track, &v1);
+        gen_random_t up;
+        SEQ_GEN_RandomGet(track, &up);
+        const u8 *mem = (const u8 *)&seq_par_layer_value[track][SEQ_GEN_RANDOM_OFFSET + 2];
+        int up_ok = up.version == GEN_RANDOM_VERSION && gen_random_amount(&up, GEN_R_CHANNEL) == 0 &&
+          gen_random_amount(&up, GEN_R_PITCH) == gen_random_amount(&saved, GEN_R_PITCH) &&
+          mem[0] == GEN_RANDOM_VERSION;
+        printf("%s: random lanes of version 1: upgraded in place, channel lane off %d, pitch lane kept %d\n",
+               up_ok ? "ok  " : "FAIL", gen_random_amount(&up, GEN_R_CHANNEL) == 0,
+               gen_random_amount(&up, GEN_R_PITCH));
+        failed |= !up_ok;
+        SEQ_GEN_RandomSet(track, &saved);
+      }
     }
 
     SEQ_GEN_CyclesSet(track, &cy_saved);
